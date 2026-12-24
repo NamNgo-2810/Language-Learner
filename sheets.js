@@ -90,6 +90,11 @@ function quoteTab(tab) {
 // reading the same way, and column J the grammar structures that come with the
 // word, as a JSON array of { pattern, meaning, example } ("[]" = checked, none
 // worth listing; empty = not checked yet).
+// Column K holds the structured version of the chiết tự that the character
+// graph is built from: a JSON object mapping each character of the word to its
+// direct components, { "清": [{ part, role, meaning }] } ([] = can't be split;
+// empty cell = not analysed yet). Column L holds the contexts a word was met
+// in, as a JSON array of { sentence, source } (source = lesson name or "").
 // normalizeRow figures out which layout a given row is and returns a common
 // { char, pinyin, sentence, session, chietu, hanViet, grammar } shape, or null if
 // the row has no word.
@@ -119,11 +124,59 @@ function grammarFromCell(value) {
   }
 }
 
+// Column K -> { char: [parts] }, or null if missing/invalid.
+function componentsFromCell(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  try {
+    const map = JSON.parse(raw);
+    if (!map || typeof map !== "object" || Array.isArray(map)) return null;
+    const out = {};
+    Object.keys(map).forEach((char) => {
+      if (Array.isArray(map[char])) out[char] = map[char].filter((p) => p && p.part);
+    });
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+// Column L -> array of { sentence, source }.
+function contextsFromCell(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return [];
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list.filter((c) => c && c.sentence) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Earlier versions added words with values.append, where Google guesses which
+// column the "table" starts in, so some rows were written several columns too
+// far right. Returns the 0-based column such a row starts at, or -1 if the row
+// is fine. A shifted row has nothing in A or D, and its first filled cells are
+// a Chinese word, its pinyin and, two cells later, a date.
+function shiftedStart(row) {
+  const col = (i) => String((row && row[i]) || "").trim();
+  if (col(0) || col(3)) return -1;
+  const start = (row || []).findIndex((v) => String(v || "").trim());
+  if (start <= 3) return -1;
+  const looksLikeWord =
+    /\p{Script=Han}/u.test(col(start)) &&
+    /\p{Script=Latin}/u.test(col(start + 1)) &&
+    /^\d{4}-\d{2}-\d{2}/.test(col(start + 3));
+  return looksLikeWord ? start : -1;
+}
+
 function normalizeRow(row) {
   const col = (i) => String((row && row[i]) || "").trim();
   const chietu = col(7) || null; // column H, shared by both layouts
   const hanViet = col(8) || null; // column I, shared by both layouts
   const grammar = grammarFromCell(col(9)); // column J, shared by both layouts
+  const components = componentsFromCell(col(10)); // column K, shared by both layouts
+  const contexts = contextsFromCell(col(11)); // column L, shared by both layouts
 
   // Native layout: char in column A.
   if (col(0)) {
@@ -138,6 +191,8 @@ function normalizeRow(row) {
       chietu,
       hanViet,
       grammar,
+      components,
+      contexts,
     };
   }
 
@@ -154,6 +209,8 @@ function normalizeRow(row) {
       chietu,
       hanViet,
       grammar,
+      components,
+      contexts,
     };
   }
 
@@ -162,19 +219,25 @@ function normalizeRow(row) {
 
 // Reads every word row for a language's tab and returns entries in the same
 // shape the client already expects from the old markdown parser:
-//   { char, pinyin, sentence, sessionIndex, sessionLabel, chietu, hanViet, grammar, rowNumber }
+//   { char, pinyin, sentence, sessionIndex, sessionLabel, chietu, hanViet, grammar,
+//     components, contexts, rowNumber }
 // Handles both the native (A-D) and form (D/E/G) row layouts on the same tab.
 // sessionIndex is assigned in the order sessions (dates) first appear.
 // rowNumber is the 1-based sheet row, used to write the cached columns back to
 // the right row later without a second lookup.
 async function readEntries(spreadsheetId, tab) {
-  const sheets = await getSheetsClient();
-  // Read A:J so both layouts (char in A, or char in D + timestamp in G) are
-  // covered, plus the shared cache columns (H chietu, I Hán Việt, J grammar).
-  const range = `${quoteTab(tab)}!A:J`;
-  const res = await sheets.spreadsheets.values.get({ spreadsheetId, range });
-  const rows = res.data.values || [];
+  return parseRows(await readRows(spreadsheetId, tab));
+}
 
+// Every filled cell of the tab. The whole tab rather than A:L, so it works on
+// tabs with fewer columns and also sees rows that were shifted to the right.
+async function readRows(spreadsheetId, tab) {
+  const sheets = await getSheetsClient();
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: quoteTab(tab) });
+  return res.data.values || [];
+}
+
+function parseRows(rows) {
   const sessionOrder = new Map(); // sessionLabel -> sessionIndex
   const entries = [];
 
@@ -198,6 +261,8 @@ async function readEntries(spreadsheetId, tab) {
       chietu: norm.chietu,
       hanViet: norm.hanViet,
       grammar: norm.grammar,
+      components: norm.components,
+      contexts: norm.contexts,
       rowNumber: i + 1,
     });
   }
@@ -216,26 +281,116 @@ async function lastSessionLabel(spreadsheetId, tab) {
   return null;
 }
 
-// Appends one word row in the "form" layout, starting at column D: char=D,
-// pinyin=E, sentence=F, session=G (columns A-C are left empty). `session` is
-// the YYYY-MM-DD label the row belongs to. `chietu` (optional) is the chiết tự
-// breakdown generated at add-time, cached in column H so it's never
-// re-requested from Claude later; `hanViet` likewise in column I, and
-// `grammar` (an array, or null if it couldn't be generated) in column J.
-async function appendEntry(spreadsheetId, tab, { char, pinyin, sentence, session, chietu, hanViet, grammar }) {
+// ---------- writing rows ----------
+
+const LAST_COLUMN = 12; // L
+
+// The tab's numeric id and size, needed for the row/column requests below.
+async function getTabProperties(spreadsheetId, tab) {
   const sheets = await getSheetsClient();
-  await sheets.spreadsheets.values.append({
+  const res = await sheets.spreadsheets.get({
     spreadsheetId,
-    range: `${quoteTab(tab)}!D:J`,
-    valueInputOption: "RAW",
-    insertDataOption: "INSERT_ROWS",
+    fields: "sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))",
+  });
+  const found = (res.data.sheets || []).find((s) => s.properties.title === tab);
+  if (!found) throw new Error(`no tab named "${tab}" in the spreadsheet`);
+  return found.properties;
+}
+
+// A request that widens the tab to column L if it's narrower, or nothing.
+function widenRequests(props) {
+  const missing = LAST_COLUMN - props.gridProperties.columnCount;
+  if (missing <= 0) return [];
+  return [{ appendDimension: { sheetId: props.sheetId, dimension: "COLUMNS", length: missing } }];
+}
+
+// Appends rows (arrays of strings, index 0 = column A) after the last row with
+// data. Uses appendCells, not values.append: values.append guesses where the
+// existing "table" starts and shifted new rows to the right, while appendCells
+// always starts at column A. It's also atomic, so two adds can't collide.
+async function appendRows(spreadsheetId, tab, rows) {
+  if (!rows.length) return;
+  const sheets = await getSheetsClient();
+  const props = await getTabProperties(spreadsheetId, tab);
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId,
     requestBody: {
-      values: [[
-        char, pinyin, sentence || "", session || "",
-        chietu || "", hanViet || "", grammar ? JSON.stringify(grammar) : "",
-      ]],
+      requests: [
+        ...widenRequests(props),
+        {
+          appendCells: {
+            sheetId: props.sheetId,
+            fields: "userEnteredValue",
+            rows: rows.map((row) => ({
+              values: row.map((v) => (v ? { userEnteredValue: { stringValue: String(v) } } : {})),
+            })),
+          },
+        },
+      ],
     },
   });
+}
+
+const jsonCell = (value) => (value ? JSON.stringify(value) : "");
+const contextsCell = (list) => (list && list.length ? JSON.stringify(list) : "");
+
+// Appends word rows in the "form" layout, starting at column D: char=D,
+// pinyin=E, sentence=F, session=G (columns A-C are left empty), then the
+// cached columns: chietu=H, hanViet=I, grammar=J, components=K, contexts=L.
+// `session` is the YYYY-MM-DD label the row belongs to. Anything Claude
+// couldn't generate stays empty and is filled in later.
+async function appendWords(spreadsheetId, tab, words) {
+  await appendRows(
+    spreadsheetId,
+    tab,
+    words.map((w) => [
+      "", "", "",
+      w.char, w.pinyin, w.sentence || "", w.session || "",
+      w.chietu || "", w.hanViet || "",
+      jsonCell(w.grammar), jsonCell(w.components), contextsCell(w.contexts),
+    ])
+  );
+}
+
+// Writes the components (column K) and/or contexts (column L) of many rows in
+// one request. `updates` is an array of { rowNumber, components?, contexts? }.
+async function updateGraphColumns(spreadsheetId, tab, updates) {
+  const data = [];
+  updates.forEach((u) => {
+    if (u.components) data.push({ range: `${quoteTab(tab)}!K${u.rowNumber}`, values: [[jsonCell(u.components)]] });
+    if (u.contexts) data.push({ range: `${quoteTab(tab)}!L${u.rowNumber}`, values: [[contextsCell(u.contexts)]] });
+  });
+  if (!data.length) return;
+  const sheets = await getSheetsClient();
+  const widen = widenRequests(await getTabProperties(spreadsheetId, tab));
+  if (widen.length) await sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: widen } });
+  await sheets.spreadsheets.values.batchUpdate({ spreadsheetId, requestBody: { valueInputOption: "RAW", data } });
+}
+
+// Reads the tab once and returns { entries, shiftedRows } (see shiftedStart).
+async function readEntriesWithShifted(spreadsheetId, tab) {
+  const rows = await readRows(spreadsheetId, tab);
+  return { entries: parseRows(rows), shiftedRows: rows.filter((r) => shiftedStart(r) !== -1).length };
+}
+
+// Moves rows that were written too far right back to column D, in place.
+// Only the cells of those rows are touched. Returns how many were moved.
+async function repairShiftedRows(spreadsheetId, tab) {
+  const rows = await readRows(spreadsheetId, tab);
+  const data = [];
+  rows.forEach((row, i) => {
+    const start = shiftedStart(row);
+    if (start === -1) return;
+    // Pad with "" so the cells the row used to occupy are cleared.
+    const values = row.slice(start);
+    while (values.length < row.length - 3) values.push("");
+    data.push({ range: `${quoteTab(tab)}!D${i + 1}`, values: [values] });
+  });
+  if (data.length) {
+    const sheets = await getSheetsClient();
+    await sheets.spreadsheets.values.batchUpdate({ spreadsheetId, requestBody: { valueInputOption: "RAW", data } });
+  }
+  return data.length;
 }
 
 // Writes (or overwrites) the cached chiết tự breakdown for one existing row,
@@ -293,16 +448,11 @@ async function updateGrammarBatch(spreadsheetId, tab, updates) {
 // Appends many word rows in a single request. `rows` is an array of
 // { char, pinyin, sentence, session }. Used by the migration script.
 async function appendEntries(spreadsheetId, tab, rows) {
-  if (!rows.length) return;
-  const sheets = await getSheetsClient();
-  const values = rows.map((r) => [r.char, r.pinyin, r.sentence || "", r.session || ""]);
-  await sheets.spreadsheets.values.append({
+  await appendRows(
     spreadsheetId,
-    range: `${quoteTab(tab)}!A:D`,
-    valueInputOption: "RAW",
-    insertDataOption: "INSERT_ROWS",
-    requestBody: { values },
-  });
+    tab,
+    rows.map((r) => [r.char, r.pinyin, r.sentence || "", r.session || ""])
+  );
 }
 
 // Returns the number of existing word rows (either layout). Used by the
@@ -316,7 +466,10 @@ module.exports = {
   isConfigured,
   readEntries,
   lastSessionLabel,
-  appendEntry,
+  readEntriesWithShifted,
+  repairShiftedRows,
+  appendWords,
+  updateGraphColumns,
   appendEntries,
   updateChietu,
   updateHanViet,

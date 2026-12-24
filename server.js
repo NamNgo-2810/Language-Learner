@@ -11,7 +11,8 @@ const { toPinyin, pinyinVariants } = require("./pinyin");
 // Hán Việt, chiết tự, grammar, writing tasks and grading) is made by the
 // browser to local-bridge.js on the learner's machine, which runs the Claude
 // Code CLI. The results that need to persist are sent back here to be saved
-// in the sheet (see /api/add-word, /api/save-word-info, /api/save-grammar).
+// in the sheet (see /api/add-words, /api/save-word-info, /api/save-grammar,
+// /api/save-components).
 
 const ROOT = __dirname;
 const MIME = {
@@ -157,6 +158,50 @@ function cleanGrammar(value) {
     }));
 }
 
+const HAN = /\p{Script=Han}/u;
+
+function hanChars(text) {
+  return [...new Set([...String(text || "")].filter((c) => HAN.test(c)))];
+}
+
+const PART_ROLES = new Set(["meaning", "sound", "both", "form"]);
+
+// { "清": [{ part, role, meaning }] } limited to the characters in `allowed`,
+// or null if there's nothing usable. [] means the character can't be split.
+function cleanComponents(value, allowed) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const out = {};
+  allowed.forEach((char) => {
+    const parts = Object.prototype.hasOwnProperty.call(value, char) ? value[char] : null;
+    if (!Array.isArray(parts)) return;
+    const seen = new Set();
+    out[char] = parts
+      .map((p) => ({
+        part: cleanText(p && p.part, 4),
+        role: PART_ROLES.has(p && p.role) ? p.role : "form",
+        meaning: cleanText(p && p.meaning, 80),
+      }))
+      .filter((p) => [...p.part].length === 1 && HAN.test(p.part) && p.part !== char && !seen.has(p.part) && seen.add(p.part))
+      .slice(0, 6);
+  });
+  return Object.keys(out).length ? out : null;
+}
+
+const MAX_CONTEXTS = 12;
+
+// Merges lists of { sentence, source }, dropping repeated sentences.
+function mergeContexts(...lists) {
+  const bySentence = new Map();
+  lists.flat().forEach((c) => {
+    const sentence = cleanText(c && c.sentence, 500);
+    const source = cleanText(c && c.source, 80);
+    if (!sentence) return;
+    if (!bySentence.has(sentence)) bySentence.set(sentence, { sentence, source });
+    else if (source && !bySentence.get(sentence).source) bySentence.get(sentence).source = source;
+  });
+  return [...bySentence.values()].slice(0, MAX_CONTEXTS);
+}
+
 const MAX_CHIETU = 2000;
 const MAX_HANVIET = 200;
 
@@ -176,7 +221,8 @@ function handleGetLanguages(req, res) {
 
 // GET /api/words?languageId=xxx — returns the language's words from its sheet
 // as parsed entries: [{ char, pinyin, sentence, sessionIndex, sessionLabel,
-// chietu, hanViet, grammar, rowNumber, pinyinVariants? }]. Multi-character
+// chietu, hanViet, grammar, components, contexts, rowNumber, pinyinVariants? }],
+// plus shiftedRows, the number of rows /api/repair-rows could recover. Multi-character
 // words also carry pinyinVariants (see pinyin.js) for multiple-choice distractors.
 function handleGetWords(req, res, query) {
   if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
@@ -187,21 +233,25 @@ function handleGetWords(req, res, query) {
   if (target.error) return sendJSON(res, target.status, { error: target.error });
 
   sheets
-    .readEntries(target.sheetId, target.tab)
-    .then((entries) => {
+    .readEntriesWithShifted(target.sheetId, target.tab)
+    .then(({ entries, shiftedRows }) => {
       entries.forEach((e) => {
         const variants = pinyinVariants(e.char, e.pinyin);
         if (variants.length) e.pinyinVariants = variants;
       });
-      sendJSON(res, 200, { ok: true, entries });
+      sendJSON(res, 200, { ok: true, entries, shiftedRows });
     })
     .catch((err) => sendJSON(res, 502, { error: err.message || "could not read sheet" }));
 }
 
-// POST /api/pinyin { char } — converts a character/word to tone-marked pinyin.
+// POST /api/pinyin { char } or { chars: [...] } — converts a character/word to tone-marked pinyin.
 // Pure/local (no network), so it works even without Sheets configured.
 function handlePinyin(req, res) {
-  withJSONBody(req, res, 1e4, (data) => {
+  withJSONBody(req, res, 5e4, (data) => {
+    if (Array.isArray(data.chars)) {
+      const pinyins = data.chars.slice(0, 500).map((c) => toPinyin(cleanText(c, 30)));
+      return sendJSON(res, 200, { ok: true, pinyins });
+    }
     const char = String(data.char || "").trim();
     if (!char) return sendJSON(res, 400, { error: "char is required" });
     try {
@@ -220,63 +270,120 @@ function lastSessionLabelOf(entries) {
   return null;
 }
 
-// POST /api/add-word { languageId, char, sentence?, pinyin?, chietu?, hanViet?, grammar? }
-// Appends a row to the language's sheet. Pinyin is generated here from the
-// character; a client-supplied `pinyin` is only a fallback if conversion
-// yields nothing. chietu / hanViet / grammar are what the browser got from
-// local-bridge.js before saving; any of them may be missing (bridge not
-// running), in which case they're filled in later.
-function handleAddWord(req, res) {
+const MAX_WORDS_PER_ADD = 200;
+
+// POST /api/add-words { languageId, words: [{ char, pinyin?, sentence?, chietu?,
+// hanViet?, grammar?, components?, contexts? }] }
+// Adds a list of words in one write. chietu / hanViet / grammar / components are
+// what the browser got from local-bridge.js; any may be missing (bridge not
+// running), in which case they're filled in later. A word that's already in the
+// sheet isn't duplicated: its new contexts are added to the existing row(s).
+// Returns { added: [entry...], updated: [{ char, contexts }], newSession }.
+function handleAddWords(req, res) {
   if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
-  withJSONBody(req, res, 1e5, async (data) => {
-    const languageId = String(data.languageId || "");
-    const char = cleanText(data.char, 30);
-    const sentence = cleanText(data.sentence, 500);
-    if (!languageId || !char) return sendJSON(res, 400, { error: "languageId and char are required" });
-
-    let pinyin = toPinyin(char);
-    if (!pinyin) pinyin = cleanText(data.pinyin, 80);
-    if (!pinyin) return sendJSON(res, 422, { error: "could not derive pinyin for that input" });
-
-    const chietu = cleanText(data.chietu, MAX_CHIETU);
-    const hanViet = cleanText(data.hanViet, MAX_HANVIET);
-    const grammar = cleanGrammar(data.grammar);
-
-    const target = resolveLanguageTarget(languageId);
+  withJSONBody(req, res, 1e6, async (data) => {
+    const target = resolveLanguageTarget(String(data.languageId || ""));
     if (target.error) return sendJSON(res, target.status, { error: target.error });
 
-    let entries;
-    try {
-      entries = await sheets.readEntries(target.sheetId, target.tab);
-    } catch (err) {
-      return sendJSON(res, 502, { error: err.message || "could not read sheet" });
+    const words = new Map();
+    for (const w of (Array.isArray(data.words) ? data.words : []).slice(0, MAX_WORDS_PER_ADD)) {
+      const char = cleanText(w && w.char, 30);
+      if (!char || words.has(char)) continue;
+      const pinyin = cleanText(w.pinyin, 80) || toPinyin(char);
+      if (!pinyin) return sendJSON(res, 422, { error: `could not derive pinyin for ${char}` });
+      words.set(char, {
+        char,
+        pinyin,
+        sentence: cleanText(w.sentence, 500),
+        chietu: cleanText(w.chietu, MAX_CHIETU),
+        hanViet: cleanText(w.hanViet, MAX_HANVIET),
+        grammar: cleanGrammar(w.grammar),
+        components: cleanComponents(w.components, hanChars(char)),
+        contexts: mergeContexts(Array.isArray(w.contexts) ? w.contexts : []),
+      });
     }
+    if (!words.size) return sendJSON(res, 400, { error: "words (array of { char, ... }) is required" });
 
     try {
+      const entries = await sheets.readEntries(target.sheetId, target.tab);
       const today = todayLabel();
       const newSession = lastSessionLabelOf(entries) !== today;
-      await sheets.appendEntry(target.sheetId, target.tab, {
-        char,
-        pinyin,
-        sentence,
-        session: today,
-        chietu,
-        hanViet,
-        grammar,
+      const existing = new Set(entries.map((e) => e.char));
+
+      const added = [...words.values()].filter((w) => !existing.has(w.char)).map((w) => ({ ...w, session: today }));
+      const updates = [];
+      const updated = [];
+      [...words.values()].filter((w) => existing.has(w.char)).forEach((w) => {
+        const incoming = mergeContexts(w.contexts, w.sentence ? [{ sentence: w.sentence }] : []);
+        if (!incoming.length) return;
+        const rows = entries.filter((e) => e.char === w.char);
+        const contexts = mergeContexts(...rows.map((e) => e.contexts), incoming);
+        rows.forEach((e) => updates.push({ rowNumber: e.rowNumber, contexts }));
+        updated.push({ char: w.char, contexts });
       });
+
+      // Updates first: they're safe to repeat if the append then fails.
+      await sheets.updateGraphColumns(target.sheetId, target.tab, updates);
+      await sheets.appendWords(target.sheetId, target.tab, added);
+
       sendJSON(res, 200, {
         ok: true,
-        char,
-        pinyin,
-        newSession,
-        sessionLabel: today,
-        chietu: chietu || null,
-        hanViet: hanViet || null,
-        grammar,
-        pinyinVariants: pinyinVariants(char, pinyin),
+        newSession: newSession && added.length > 0,
+        added: added.map((w) => ({
+          char: w.char,
+          pinyin: w.pinyin,
+          sentence: w.sentence || null,
+          sessionLabel: today,
+          chietu: w.chietu || null,
+          hanViet: w.hanViet || null,
+          grammar: w.grammar,
+          components: w.components,
+          contexts: w.contexts,
+          pinyinVariants: pinyinVariants(w.char, w.pinyin),
+        })),
+        updated,
       });
     } catch (err) {
       sendJSON(res, 502, { error: err.message || "write failed" });
+    }
+  });
+}
+
+// POST /api/save-components { languageId, components: { "清": [parts] } }
+// Fills column K for rows that don't have every character analysed yet.
+function handleSaveComponents(req, res) {
+  if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
+  withJSONBody(req, res, 1e6, async (data) => {
+    const target = resolveLanguageTarget(String(data.languageId || ""));
+    if (target.error) return sendJSON(res, target.status, { error: target.error });
+    const incoming = data.components && typeof data.components === "object" ? data.components : {};
+    try {
+      const entries = await sheets.readEntries(target.sheetId, target.tab);
+      const updates = [];
+      entries.forEach((e) => {
+        const missing = hanChars(e.char).filter((c) => !(e.components && e.components[c]));
+        const found = cleanComponents(incoming, missing);
+        if (found) updates.push({ rowNumber: e.rowNumber, components: { ...e.components, ...found } });
+      });
+      await sheets.updateGraphColumns(target.sheetId, target.tab, updates);
+      sendJSON(res, 200, { ok: true, rows: updates.length });
+    } catch (err) {
+      sendJSON(res, 502, { error: err.message || "save failed" });
+    }
+  });
+}
+
+// POST /api/repair-rows { languageId } — moves rows that an earlier version
+// wrote too far right back to column D, so the app can see those words again.
+function handleRepairRows(req, res) {
+  if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
+  withJSONBody(req, res, 1e4, async (data) => {
+    const target = resolveLanguageTarget(String(data.languageId || ""));
+    if (target.error) return sendJSON(res, target.status, { error: target.error });
+    try {
+      sendJSON(res, 200, { ok: true, rows: await sheets.repairShiftedRows(target.sheetId, target.tab) });
+    } catch (err) {
+      sendJSON(res, 502, { error: err.message || "repair failed" });
     }
   });
 }
@@ -411,7 +518,9 @@ function handleRequest(req, res) {
   if (req.method === "GET" && pathname === "/api/languages") return handleGetLanguages(req, res);
   if (req.method === "GET" && pathname === "/api/words") return handleGetWords(req, res, parsedUrl.searchParams);
   if (req.method === "POST" && pathname === "/api/pinyin") return handlePinyin(req, res);
-  if (req.method === "POST" && pathname === "/api/add-word") return handleAddWord(req, res);
+  if (req.method === "POST" && pathname === "/api/add-words") return handleAddWords(req, res);
+  if (req.method === "POST" && pathname === "/api/save-components") return handleSaveComponents(req, res);
+  if (req.method === "POST" && pathname === "/api/repair-rows") return handleRepairRows(req, res);
   if (req.method === "POST" && pathname === "/api/save-word-info") return handleSaveWordInfo(req, res);
   if (req.method === "POST" && pathname === "/api/save-grammar") return handleSaveGrammar(req, res);
   if (req.method === "GET") return serveStatic(req, res);

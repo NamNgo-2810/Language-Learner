@@ -1265,3 +1265,134 @@ body.theme-xiyouji::after {
   color: var(--gold);
 }
 .theme-xiyouji .theme-toggle:hover { border-color: var(--gold); color: var(--gold-light); }
+
+/* word base lookup */
+.wordbase-search, .add-form textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 1.1rem;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+}
+.wordbase-summary { margin-top: 12px; color: var(--subtle); display: flex; flex-wrap: wrap; gap: 8px; }
+.wordbase-chip { font-family: inherit; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; font-size: 1.2rem; color: var(--text); }
+.wordbase-chip small { font-size: 0.75rem; color: var(--subtle); }
+button.wordbase-chip, button.wordbase-row { cursor: pointer; }
+button.wordbase-chip:hover, button.wordbase-row:hover { border-color: var(--accent); }
+button.wordbase-row { font-family: inherit; color: var(--text); width: 100%; }
+.wordbase-row > span:first-child { white-space: nowrap; }
+.wordbase-row { gap: 12px; text-align: right; }
+
+/* adding a word list */
+.field { display: flex; flex-direction: column; gap: 6px; font-weight: 600; font-size: 0.95rem; }
+.field small { display: block; font-weight: 400; color: var(--subtle); }
+.add-form textarea { resize: vertical; line-height: 1.6; }
+.bulk-status { min-height: 1.4rem; margin: 14px 0 0; color: var(--subtle); }
+.bulk-status.incorrect { color: var(--bad); }
+.bulk-row {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+.bulk-row.off > :not(.bulk-head) { display: none; }
+.bulk-row.off .bulk-char { opacity: 0.55; }
+.bulk-head { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.bulk-head .added-pinyin { margin-left: auto; text-align: right; color: var(--subtle); font-size: 0.9rem; }
+.bulk-char { font-size: 1.5rem; white-space: nowrap; }
+.bulk-field { display: grid; grid-template-columns: 72px 1fr; align-items: center; gap: 8px; }
+.bulk-field span { color: var(--subtle); font-size: 0.85rem; }
+.bulk-field input {
+  min-width: 0;
+  font: inherit;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+}
+.bulk-actions { flex-wrap: wrap; }
+.primary-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.single-add { margin-top: 28px; }
+.single-add summary { cursor: pointer; color: var(--subtle); }
+.diff-line { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--border); }
+#bulk-diff .subtle { margin: 14px 0 8px; }
+
+/* character map */
+.map-card {
+  width: 100%;
+  margin-top: 16px;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.map-card:hover { background: var(--card-hover); }
+.map-card-text { display: grid; gap: 4px; }
+.notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+}
+.notice span { flex: 1 1 220px; }
+.graph-toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
+.graph-toolbar .wordbase-search { flex: 1; min-width: 0; }
+.graph-toolbar .secondary-btn { white-space: nowrap; }
+.graph-canvas {
+  display: block;
+  width: 100%;
+  height: min(440px, 60vh);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  touch-action: none; /* one finger pans the map, two zoom it */
+}
+.graph-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: 0.8rem; color: var(--subtle); }
+.graph-legend .dot { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; border: 2px solid var(--subtle); }
+.graph-legend .dot.good { border-color: var(--good); }
+.graph-legend .dot.bad { border-color: var(--bad); }
+.graph-legend .dot.part { border-style: dashed; }
+.graph-detail { margin-top: 18px; }
+.graph-detail h4 { margin: 14px 0 6px; font-size: 0.9rem; color: var(--subtle); font-weight: 600; }
+.graph-detail p { margin: 8px 0; line-height: 1.5; }
+.graph-detail .primary-btn { margin-top: 18px; }
+.graph-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+.graph-glyph { font-size: 2.2rem; }
+.graph-heading { font-size: 1rem; margin: 24px 0 8px; }
+.subtle-inline { color: var(--subtle); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.node-chip {
+  font: inherit;
+  font-size: 1.05rem;
+  padding: 5px 10px;
+  min-width: 38px;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.node-chip small { font-size: 0.75rem; color: var(--subtle); }
+.node-chip:hover { border-color: var(--accent); }
+.node-chip.added { border-color: var(--good); }
+.node-chip.part { border-style: dashed; }
+.context-list { margin: 0; padding-left: 20px; line-height: 1.7; }
+.context-list .target { color: var(--accent); }
+.context-list .node-chip { font-size: 0.75rem; padding: 2px 8px; }
+.parts-line { margin-top: 4px; font-size: 0.95rem; }

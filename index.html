@@ -50,11 +50,34 @@
       <div class="today-label" id="today-label"></div>
     </div>
 
+    <div id="shifted-banner" class="notice hidden">
+      <span id="shifted-text"></span>
+      <button type="button" class="secondary-btn" id="shifted-fix-btn">Move them back</button>
+    </div>
+
+    <button class="map-card" id="go-to-graph" type="button">
+      <span class="mode-icon">🕸️</span>
+      <span class="map-card-text">
+        <span class="mode-name">Character Map</span>
+        <span class="mode-desc" id="graph-card-desc"></span>
+      </span>
+    </button>
+
     <div class="card-list">
       <button class="mode-card" data-mode="flashcard">
         <span class="mode-icon">🔁</span>
         <span class="mode-name">Flashcards</span>
         <span class="mode-desc">Reveal the pinyin, rate yourself</span>
+      </button>
+      <button class="mode-card" data-mode="context">
+        <span class="mode-icon">💬</span>
+        <span class="mode-name">In Context</span>
+        <span class="mode-desc">Read the sentence you met a word in, pick the word that's missing</span>
+      </button>
+      <button class="mode-card" data-mode="family">
+        <span class="mode-icon">🧬</span>
+        <span class="mode-name">Character Families</span>
+        <span class="mode-desc">Tell apart characters that share a component (清 请 情 晴)</span>
       </button>
       <button class="mode-card" data-mode="mc-pinyin">
         <span class="mode-icon">✅</span>
@@ -121,7 +144,8 @@
       <input type="checkbox" id="study-all-toggle">
       Study everything (skip smart prioritization / session cap)
     </label>
-    <button class="link-btn" id="go-to-add">+ Add new characters</button>
+    <button class="link-btn" id="go-to-add">+ Add new words</button>
+    <button class="link-btn" id="go-to-wordbase">🔍 Look up a word</button>
     <button class="link-btn" id="back-to-language">&larr; back</button>
   </section>
 
@@ -156,21 +180,91 @@
 
   <!-- Screen 2b: add new characters -->
   <section id="screen-add" class="screen hidden">
-    <h2>Add characters to <span id="add-lang-name"></span></h2>
-    <p class="subtle">Each one is saved as a new row in the language's Google Sheet. Pinyin is filled in automatically.</p>
-    <form id="add-form" class="add-form">
-      <input type="text" id="add-char" placeholder="character, e.g. 好" autocomplete="off">
-      <input type="text" id="add-pinyin" placeholder="pinyin (auto-filled)" autocomplete="off" readonly>
-      <div class="sentence-row">
-        <input type="text" id="add-sentence" placeholder="example sentence (optional), e.g. 你好吗？" autocomplete="off">
-        <button type="button" class="secondary-btn" id="generate-sentence-btn">✨ Generate</button>
+    <h2>Add words to <span id="add-lang-name"></span></h2>
+
+    <div id="bulk-input">
+      <p class="subtle">Paste a whole word list, the lesson text, or both. Each word gets pinyin, Hán Việt, chiết tự and a sentence, and is linked to the characters you already know.</p>
+      <div class="add-form">
+        <label class="field">
+          <span>Word list <small>one per line, or separated by commas; pinyin and meanings are ignored</small></span>
+          <textarea id="bulk-list" rows="5" lang="zh-CN" placeholder="清楚&#10;请假 qǐngjià&#10;心情、眼睛"></textarea>
+        </label>
+        <label class="field">
+          <span>Lesson text <small>optional; your words' sentences come from here. Leave the list empty to pick words out of the text</small></span>
+          <textarea id="bulk-passage" rows="4" lang="zh-CN" maxlength="6000"></textarea>
+        </label>
+        <label class="field">
+          <span>Lesson name <small>optional; groups these words on the map</small></span>
+          <input type="text" id="bulk-source" maxlength="80" placeholder="e.g. HSK4 Bài 1" autocomplete="off">
+        </label>
+        <button type="button" class="primary-btn" id="bulk-prepare-btn">Prepare list</button>
       </div>
-      <button type="submit" class="primary-btn">Add</button>
-    </form>
-    <div id="add-confusable-warning" class="hidden"></div>
-    <div id="add-feedback"></div>
-    <div id="add-recent" class="card-list"></div>
+    </div>
+
+    <div id="bulk-status" class="bulk-status" role="status" aria-live="polite"></div>
+
+    <div id="bulk-preview" class="hidden">
+      <div id="bulk-rows" class="card-list"></div>
+      <div class="button-row bulk-actions">
+        <button type="button" class="primary-btn" id="bulk-go-btn"></button>
+        <button type="button" class="secondary-btn hidden" id="bulk-retry-btn">Try Claude again</button>
+        <button type="button" class="secondary-btn" id="bulk-cancel-btn">Start over</button>
+      </div>
+    </div>
+
+    <div id="bulk-diff" class="hidden"></div>
+
+    <details class="single-add">
+      <summary>Add a single word instead</summary>
+      <form id="add-form" class="add-form">
+        <input type="text" id="add-char" placeholder="character, e.g. 好" autocomplete="off">
+        <input type="text" id="add-pinyin" placeholder="pinyin (auto-filled)" autocomplete="off" readonly>
+        <div class="sentence-row">
+          <input type="text" id="add-sentence" placeholder="example sentence (optional), e.g. 你好吗？" autocomplete="off">
+          <button type="button" class="secondary-btn" id="generate-sentence-btn">✨ Generate</button>
+        </div>
+        <button type="submit" class="primary-btn">Add</button>
+      </form>
+      <div id="add-confusable-warning" class="hidden"></div>
+      <div id="add-feedback"></div>
+      <div id="add-recent" class="card-list"></div>
+    </details>
     <button class="link-btn" id="back-to-modes-from-add">&larr; done adding</button>
+  </section>
+
+  <!-- Screen 2c: word base lookup -->
+  <section id="screen-wordbase" class="screen hidden">
+    <h2>Look up in <span id="wordbase-lang-name"></span></h2>
+    <p class="subtle">Paste or type a character or word (or pinyin / Hán Việt) to check whether it's already in your word base.</p>
+    <input type="text" id="wordbase-search" class="wordbase-search" placeholder="e.g. 好, 学习, xuexi" autocomplete="off">
+    <div id="wordbase-summary" class="wordbase-summary"></div>
+    <div id="wordbase-results" class="card-list"></div>
+    <button class="link-btn" id="back-to-modes-from-wordbase">&larr; back</button>
+  </section>
+
+  <!-- Screen 2d: character map -->
+  <section id="screen-graph" class="screen hidden">
+    <h2>Character Map</h2>
+    <p class="subtle" id="graph-summary"></p>
+    <div id="graph-missing" class="notice hidden">
+      <span id="graph-missing-text"></span>
+      <button type="button" class="secondary-btn" id="graph-build-btn">Link them with Claude</button>
+    </div>
+    <div class="graph-toolbar">
+      <input type="text" id="graph-search" class="wordbase-search" lang="zh-CN" placeholder="Go to a character, e.g. 青" autocomplete="off" aria-label="Go to a character or word">
+      <button type="button" class="secondary-btn" id="graph-overview-btn">Whole map</button>
+    </div>
+    <canvas id="graph-canvas" class="graph-canvas" role="img" aria-label="Map of linked characters. The same links are listed below."></canvas>
+    <div class="graph-legend">
+      <span><i class="dot good"></i>remembered</span>
+      <span><i class="dot bad"></i>weak</span>
+      <span><i class="dot new"></i>not practiced</span>
+      <span><i class="dot part"></i>component only</span>
+    </div>
+    <div id="graph-detail" class="graph-detail hidden"></div>
+    <h3 class="graph-heading" id="graph-families-heading">Biggest families</h3>
+    <div id="graph-families" class="chip-row"></div>
+    <button class="link-btn" id="back-to-modes-from-graph">&larr; back</button>
   </section>
 
   <!-- Screen 3: quiz -->
@@ -413,6 +507,7 @@
   </section>
 
 </div>
+<script src="graph.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
