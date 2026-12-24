@@ -262,14 +262,6 @@ function handlePinyin(req, res) {
   });
 }
 
-// The session label (date) of the most recently added row, or null.
-function lastSessionLabelOf(entries) {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].sessionLabel) return entries[i].sessionLabel;
-  }
-  return null;
-}
-
 const MAX_WORDS_PER_ADD = 200;
 
 // POST /api/add-words { languageId, words: [{ char, pinyin?, sentence?, chietu?,
@@ -278,7 +270,7 @@ const MAX_WORDS_PER_ADD = 200;
 // what the browser got from local-bridge.js; any may be missing (bridge not
 // running), in which case they're filled in later. A word that's already in the
 // sheet isn't duplicated: its new contexts are added to the existing row(s).
-// Returns { added: [entry...], updated: [{ char, contexts }], newSession }.
+// Returns { added: [entry...], updated: [{ char, contexts }] }.
 function handleAddWords(req, res) {
   if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
   withJSONBody(req, res, 1e6, async (data) => {
@@ -307,7 +299,6 @@ function handleAddWords(req, res) {
     try {
       const entries = await sheets.readEntries(target.sheetId, target.tab);
       const today = todayLabel();
-      const newSession = lastSessionLabelOf(entries) !== today;
       const existing = new Set(entries.map((e) => e.char));
 
       const added = [...words.values()].filter((w) => !existing.has(w.char)).map((w) => ({ ...w, session: today }));
@@ -328,7 +319,6 @@ function handleAddWords(req, res) {
 
       sendJSON(res, 200, {
         ok: true,
-        newSession: newSession && added.length > 0,
         added: added.map((w) => ({
           char: w.char,
           pinyin: w.pinyin,

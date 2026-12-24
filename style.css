@@ -650,92 +650,6 @@ h2 { font-size: 1.15rem; margin: 0 0 4px; }
 }
 .issue-why { color: var(--subtle); font-size: 0.9rem; margin-top: 2px; }
 
-/* ---------- day/session picker modal ---------- */
-
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  background: rgba(0, 0, 0, 0.6);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-.modal {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 24px;
-  width: 100%;
-  max-width: 420px;
-  max-height: 85vh;
-  overflow-y: auto;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
-}
-.day-picker-actions {
-  display: flex;
-  gap: 14px;
-  margin: 4px 0 12px;
-}
-.link-btn.inline { margin-top: 0; }
-
-.day-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 16px;
-}
-.day-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 14px;
-  cursor: pointer;
-  font-size: 1rem;
-}
-.day-row:hover { background: var(--card-hover); }
-.day-row input { accent-color: var(--accent); width: 16px; height: 16px; }
-.day-row .day-label { flex: 1; }
-.day-row .day-count { color: var(--subtle); font-size: 0.85rem; }
-.day-row.is-latest .day-label::after {
-  content: "newest";
-  margin-left: 8px;
-  font-size: 0.7rem;
-  color: var(--accent);
-  border: 1px solid var(--accent);
-  border-radius: 6px;
-  padding: 1px 6px;
-}
-
-.day-mix-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 0.95rem;
-  color: var(--subtle);
-  margin-bottom: 12px;
-}
-.day-mix-row input {
-  width: 72px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text);
-  font-size: 1rem;
-}
-.day-picker-feedback {
-  color: var(--bad);
-  font-size: 0.85rem;
-  min-height: 1.1em;
-  margin-bottom: 8px;
-}
-
 /* ---------- story pinyin practice + diff ---------- */
 
 .pinyin-practice {
@@ -979,12 +893,11 @@ body.theme-xiyouji {
   color: var(--subtle);
 }
 
-/* ---------- lacquer panels (mode cards, day rows, chips) ---------- */
+/* ---------- lacquer panels (mode cards, chips) ---------- */
 
 .theme-xiyouji .lang-card,
 .theme-xiyouji .mode-card,
 .theme-xiyouji .today-card,
-.theme-xiyouji .day-row,
 .theme-xiyouji .added-row,
 .theme-xiyouji .missed-chip,
 .theme-xiyouji .pinyin-practice-line,
@@ -1001,8 +914,7 @@ body.theme-xiyouji {
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
 }
 .theme-xiyouji .lang-card:hover,
-.theme-xiyouji .mode-card:hover,
-.theme-xiyouji .day-row:hover {
+.theme-xiyouji .mode-card:hover {
   background: linear-gradient(160deg, #47200f, var(--card-hover) 60%);
   border-color: var(--gold);
   box-shadow: 0 0 0 1px rgba(232, 178, 58, 0.25), 0 6px 18px rgba(232, 178, 58, 0.12);
@@ -1191,17 +1103,10 @@ body.theme-xiyouji {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
-.theme-xiyouji .toggle-row input,
-.theme-xiyouji .day-row input { accent-color: var(--cinnabar); }
+.theme-xiyouji .toggle-row input { accent-color: var(--cinnabar); }
 
-/* ---------- modal, popup, toast ---------- */
+/* ---------- popup, toast ---------- */
 
-.theme-xiyouji .modal-overlay { background: rgba(20, 5, 3, 0.72); }
-.theme-xiyouji .modal {
-  background: linear-gradient(180deg, #2a100c, var(--bg));
-  border: 1px solid var(--gold);
-  box-shadow: 0 0 0 4px rgba(184, 38, 28, 0.35), 0 16px 48px rgba(0, 0, 0, 0.6);
-}
 .theme-xiyouji .pinyin-popup {
   background: var(--cinnabar);
   border: 1px solid var(--gold);
@@ -1215,7 +1120,6 @@ body.theme-xiyouji {
 .theme-xiyouji .compose-word { background: #3a1a12; }
 .theme-xiyouji .quiz-card .compose-word { background: #e6d1a3; }
 .theme-xiyouji .issue-cat { background: #3a1a12; }
-.theme-xiyouji .day-row.is-latest .day-label::after { color: var(--gold); border-color: var(--gold); }
 .theme-xiyouji .rem-bar { background: #2a0f0b; }
 
 /* ---------- background figures: the pilgrims walking west, and brushed 西游记 ---------- */
@@ -1396,3 +1300,16 @@ button.wordbase-row { font-family: inherit; color: var(--text); width: 100%; }
 .context-list .target { color: var(--accent); }
 .context-list .node-chip { font-size: 0.75rem; padding: 2px 8px; }
 .parts-line { margin-top: 4px; font-size: 0.95rem; }
+
+/* mode screen: main actions and hard words */
+.top-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.top-actions > button { flex: 1 1 200px; }
+.hard-words { margin-top: 18px; }
+.hard-words h3 { margin: 0 0 8px; font-size: 1rem; }
+
+/* story title and topic wish */
+.story-control.story-wish { flex: 1 1 100%; }
+.story-control.story-wish input { width: 100%; }
+.story-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 2px 12px; margin-bottom: 12px; }
+.story-title b { font-size: 1.4rem; }
+.story-title span { color: var(--subtle); font-size: 0.9rem; }

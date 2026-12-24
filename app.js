@@ -29,16 +29,12 @@ function setChietuEnabled(enabled) {
 const state = {
   languages: [],
   currentLanguage: null,
-  entries: [],       // [{char, pinyin, sentence, sessionIndex, sessionLabel}] for the active language
+  entries: [],       // [{char, pinyin, sentence, sessionLabel, ...}] for the active language
   mode: null,
   queue: [],         // question objects for the current run
   index: 0,
   missed: [],        // entries missed during this run
   correctCount: 0,
-  // The pool a quiz draws from after the day picker. Null = whole list.
-  activeEntries: null,
-  // True for a random run (unweighted shuffle, no date selection).
-  randomOrder: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -149,6 +145,7 @@ function toggleLanguageTheme() {
 function showScreen(name) {
   Object.values(screens).forEach((s) => s.classList.add("hidden"));
   screens[name].classList.remove("hidden");
+  if (name === "mode") refreshModeScreen(); // the hard-word list and progress change after every quiz
   onLanguageScreen = name === "language";
   applyLanguageTheme();
 }
@@ -312,9 +309,11 @@ const SLOW_MS = 12000;
 
 // Records a quiz result. `elapsedMs` (optional) is how long a *correct* typed
 // answer took; it feeds a running average (EMA) used for the remembering score
-// and to resurface slow-but-correct words. Old records ({seen,wrong}) upgrade
-// transparently.
-function recordResult(languageId, char, known, elapsedMs) {
+// and to resurface slow-but-correct words. `recallMs` (optional) is the same for any
+// timed mode; it's compared with the learner's usual pace in that mode, so
+// hesitating counts as a sign of difficulty even when the answer was right.
+// Old records ({seen,wrong}) upgrade transparently.
+function recordResult(languageId, char, known, elapsedMs, recallMs = elapsedMs) {
   const stats = loadStats();
   stats[languageId] = stats[languageId] || {};
   const rec = stats[languageId][char] || { seen: 0, wrong: 0 };
@@ -327,6 +326,19 @@ function recordResult(languageId, char, known, elapsedMs) {
   // word you used to miss, and a fresh miss heats it right back up.
   const miss = known ? 0 : 1;
   rec.errEma = hadHistory ? prevErr * 0.6 + miss * 0.4 : miss;
+
+  // Correct answers in a row, counting repeats within a few hours once:
+  // remembering a word a day later proves more than three times in a minute.
+  const streak = correctStreak(rec, prevErr, hadHistory);
+  if (!known) {
+    if (streak >= 2) rec.lapses = (rec.lapses || 0) + 1; // you knew it, then lost it
+    rec.streak = 0;
+  } else {
+    const spaced = !rec.lastSeen || Date.now() - rec.lastSeen > 6 * 3600000;
+    rec.streak = streak === 0 || spaced ? streak + 1 : streak;
+    const slow = slowerThanUsual(state.mode, recallMs);
+    if (slow !== null) rec.slow = typeof rec.slow === "number" ? rec.slow * 0.6 + slow * 0.4 : slow;
+  }
 
   if (typeof elapsedMs === "number" && isFinite(elapsedMs) && elapsedMs > 0) {
     const clamped = Math.min(elapsedMs, 60000); // ignore afk-long outliers
@@ -435,94 +447,145 @@ function toggleCurrentFlag() {
   updateFlagButton(entry);
 }
 
-// weight favors words you've gotten wrong before, words never quizzed yet,
-// words you're slow to recall, words from the most recent class session(s),
-// and words the learner has manually flagged as hard to remember
-function computeWeight(entry, maxSessionIndex) {
-  const rec = statFor(entry.char);
-  const wrongBoost = recentErrorRate(rec) * 8;
-  const unseenBoost = rec ? 0 : 2;
-  const slowBoost = rec ? slownessFactor(rec) * 3 : 0; // slow-but-correct resurfaces
-  const flaggedBoost = rec && rec.flagged ? 8 : 0; // a strong, deliberate boost
-  const lookAlikeBoost = isBoosted(rec) ? 4 : 0; // you just missed a look-alike
-  let recencyBoost = 0;
-  if (entry.sessionIndex >= 0 && maxSessionIndex >= 0) {
-    if (entry.sessionIndex === maxSessionIndex) recencyBoost = 4;
-    else if (entry.sessionIndex === maxSessionIndex - 1) recencyBoost = 2;
+// ---------- which words are hard ----------
+
+// The learner's usual answer time per mode: { mode: { avg, n } }.
+const PACE_KEY = "lang-learner-pace";
+
+// 0 (usual speed or faster) .. 1 (2.5x the usual time or more), or null when
+// there's no time or too little history to compare with. Updates the average.
+function slowerThanUsual(mode, ms) {
+  if (typeof ms !== "number" || !isFinite(ms) || ms <= 0 || ms > 60000) return null; // over a minute: they walked away
+  let paces;
+  try {
+    paces = JSON.parse(localStorage.getItem(PACE_KEY)) || {};
+  } catch {
+    paces = {};
   }
-  return 1 + wrongBoost + unseenBoost + slowBoost + flaggedBoost + lookAlikeBoost + recencyBoost;
+  const pace = paces[mode] || { avg: ms, n: 0 };
+  const slow = pace.n >= 8 ? Math.max(0, Math.min(1, (ms / pace.avg - 1) / 1.5)) : null;
+  paces[mode] = { avg: pace.avg + (ms - pace.avg) / Math.min(pace.n + 1, 30), n: pace.n + 1 };
+  localStorage.setItem(PACE_KEY, JSON.stringify(paces));
+  return slow;
 }
 
-// "New" = from the two most recent class sessions.
-const RECENT_SESSIONS = 2;
+// How long this question took, for modes where the time says something about
+// recall (not ones that wait for Claude, play audio or ask you to write).
+const TIMED_MODES = new Set(["mc-pinyin", "mc-char", "context", "family"]);
 
-function isRecentEntry(entry, maxIdx = maxSessionIndex(state.entries)) {
-  return entry.sessionIndex >= 0 && entry.sessionIndex > maxIdx - RECENT_SESSIONS;
+function recallTime() {
+  return TIMED_MODES.has(state.mode) && state.questionStart ? Date.now() - state.questionStart : undefined;
 }
 
-function recentEntries() {
-  const maxIdx = maxSessionIndex(state.entries);
-  return state.entries.filter((e) => isRecentEntry(e, maxIdx));
+// Records from before streaks were kept get an estimate.
+function correctStreak(rec, err = recentErrorRate(rec), answered = rec.seen > 0) {
+  if (typeof rec.streak === "number") return rec.streak;
+  return answered && err < 0.3 ? Math.min(3, Math.max(0, rec.seen - 1 - rec.wrong)) : 0;
 }
 
-// A word you're currently struggling with: flagged, missed recently, or with
-// a low remembering score.
-function isWeak(rec) {
-  if (!rec) return false;
-  if (rec.flagged) return true;
-  if (!rec.seen) return false;
-  return recentErrorRate(rec) >= 0.3 || rememberingLevel(rec) < 60;
+const UNSEEN_HARDNESS = 45;
+const HARD_FROM = 40;
+
+// How hard a word is for you, 0 (solid) .. 100, only from how you've done on it:
+//   misses, recent ones most   up to 60 + 10 if the last answer was wrong
+//   misses over its lifetime   up to 20
+//   forgotten after knowing it up to 15
+//   slower than your usual     up to 15
+//   likely to have faded       up to 20 (each spaced correct answer doubles how long it keeps)
+// plus 15 if you just missed a look-alike, and flagged words always count as hard.
+// When a word was added plays no part.
+function hardness(rec) {
+  if (!rec) return UNSEEN_HARDNESS;
+  let score = UNSEEN_HARDNESS;
+  if (rec.seen) {
+    const err = recentErrorRate(rec);
+    const streak = correctStreak(rec);
+    const keepsDays = 1.5 * 2 ** Math.min(streak, 6) * (1 - err / 2);
+    const days = rec.lastSeen ? (Date.now() - rec.lastSeen) / 86400000 : 30;
+    score =
+      err * 60 +
+      (rec.streak === 0 ? 10 : 0) +
+      ((rec.wrong + 0.5) / (rec.seen + 2)) * 20 +
+      Math.min(rec.lapses || 0, 3) * 5 +
+      (rec.slow || 0) * 15 +
+      (1 - 2 ** (-days / keepsDays)) * 20;
+  }
+  if (isBoosted(rec)) score += 15;
+  if (rec.flagged) score = Math.max(score, 60) + 15;
+  return Math.min(100, score);
 }
 
-// Older, solid words: resurface the ones you haven't seen in longest.
-function reviewWeight(entry) {
-  const rec = statFor(entry.char);
-  if (!rec || !rec.lastSeen) return 4;
-  const days = (Date.now() - rec.lastSeen) / 86400000;
-  return 1 + Math.min(days, 14) / 2;
+// A word you've shown you struggle with. Words never quizzed aren't "hard",
+// just unknown.
+function isHard(rec) {
+  return Boolean(rec) && (Boolean(rec.flagged) || (rec.seen > 0 && hardness(rec) >= HARD_FROM));
 }
 
-// ---------- parsing ----------
-// Format per line: "char pinyin" or "char pinyin | example sentence"
-// Optional "## label" lines mark the start of a new class session, used to
-// figure out which words were learned most recently.
+function uniqueWords(entries) {
+  return [...new Map(entries.map((e) => [e.char, e])).values()];
+}
 
-function parseEntries(raw) {
-  const entries = [];
-  let sessionIndex = -1;
-  let sessionLabel = null;
+// Hardest first. The jitter keeps near-equal words from always coming in the
+// same order. Reads the stats once: this runs over the whole list.
+function hardestFirst(entries, jitter = 12) {
+  const stats = loadStats()[state.currentLanguage.id] || {};
+  return entries
+    .map((e) => ({ e, h: hardness(stats[e.char]) + Math.random() * jitter }))
+    .sort((a, b) => b.h - a.h)
+    .map(({ e }) => e);
+}
 
-  raw.split(/\r?\n/).forEach((rawLine) => {
-    const line = rawLine.trim();
-    if (!line) return;
+// The words a session should cover: hard words first, up to this share of it,
+// then ones never quizzed (they may be hard too, there's no telling yet), then
+// the known words most likely to have faded.
+const HARD_SHARE = 0.75;
 
-    const headerMatch = line.match(/^##\s+(.+)$/);
-    if (headerMatch) {
-      sessionIndex++;
-      sessionLabel = headerMatch[1].trim();
-      return;
-    }
-
-    // strip common markdown list prefixes like "1. ", "- ", "* "
-    const cleaned = line.replace(/^(\d+[.)]|[-*])\s*/, "");
-    const [main, sentencePart] = cleaned.split("|").map((s) => s.trim());
-    const match = main.match(/^(\S+)\s+(.+)$/);
-    if (!match) return;
-
-    entries.push({
-      char: match[1],
-      pinyin: match[2].trim(),
-      sentence: sentencePart || null,
-      sessionIndex,
-      sessionLabel,
-    });
+function pickStudyWords(entries, count) {
+  const words = uniqueWords(entries);
+  if (words.length <= count) return hardestFirst(words);
+  const stats = loadStats()[state.currentLanguage.id] || {};
+  const hard = [];
+  const unseen = [];
+  const known = [];
+  words.forEach((e) => {
+    const rec = stats[e.char];
+    if (isHard(rec) || isBoosted(rec)) hard.push(e);
+    else if (!rec || !rec.seen) unseen.push(e);
+    else known.push(e);
   });
-
-  return entries;
+  const hardRanked = hardestFirst(hard);
+  const nHard = Math.min(hard.length, Math.ceil(count * HARD_SHARE));
+  const picked = [...hardRanked.slice(0, nHard), ...shuffle(unseen), ...hardestFirst(known)].slice(0, count);
+  // Too few others to fill the rest: go on with hard words.
+  picked.push(...hardRanked.slice(nHard, nHard + count - picked.length));
+  return hardestFirst(picked);
 }
 
-function maxSessionIndex(entries) {
-  return entries.reduce((max, e) => Math.max(max, e.sessionIndex), -1);
+// A few priority words for a story or writing task, varied between calls.
+function pickFocusWords(count) {
+  return shuffle(pickStudyWords(state.entries, count * 2)).slice(0, count);
+}
+
+function hardReason(rec) {
+  if (rec.seen && rec.wrong) return `missed ${rec.wrong}/${rec.seen}`;
+  if (rec.flagged) return "flagged";
+  return rec.slow >= 0.4 ? "slow" : "fading";
+}
+
+const HARD_LIST_MAX = 12;
+
+function renderHardWords() {
+  const stats = loadStats()[state.currentLanguage.id] || {};
+  const hard = hardestFirst(uniqueWords(state.entries).filter((e) => isHard(stats[e.char])), 0);
+  el("hard-words-title").textContent = hard.length
+    ? `Hardest for you right now (${hard.length})`
+    : "Hardest for you right now";
+  el("hard-words-list").innerHTML = hard.length
+    ? hard
+        .slice(0, HARD_LIST_MAX)
+        .map((e) => `<button type="button" class="node-chip" data-node="${escapeAttr(entryNodeId(e))}">${escapeHtml(e.char)} <small>${hardReason(stats[e.char])}</small></button>`)
+        .join("")
+    : '<span class="subtle-inline">None yet. Words you miss, answer slowly or start to forget will show up here and come first in every mode.</span>';
 }
 
 // groups of entries that share the same pinyin once tones are stripped
@@ -539,61 +602,6 @@ function confusableGroups(entries) {
 function confusablesFor(entry, entries) {
   const key = normalizePinyin(entry.pinyin);
   return entries.filter((e) => e.char !== entry.char && normalizePinyin(e.pinyin) === key);
-}
-
-// ---------- day / session grouping ----------
-
-// Groups the current language's entries by their session label (the day they
-// were added). Returns [{ label, index, entries }] sorted newest-first — dated
-// labels (YYYY-MM-DD) descending, with any undated/blank group last.
-function sessionGroups() {
-  const byLabel = new Map();
-  state.entries.forEach((e) => {
-    const label = e.sessionLabel || "(undated)";
-    if (!byLabel.has(label)) byLabel.set(label, { label, index: e.sessionIndex, entries: [] });
-    byLabel.get(label).entries.push(e);
-  });
-  const groups = [...byLabel.values()];
-  groups.sort((a, b) => {
-    const aDate = /^\d{4}-\d{2}-\d{2}$/.test(a.label);
-    const bDate = /^\d{4}-\d{2}-\d{2}$/.test(b.label);
-    if (aDate && bDate) return a.label < b.label ? 1 : -1; // newest date first
-    if (aDate !== bDate) return aDate ? -1 : 1; // dated groups before undated
-    return b.index - a.index; // fall back to session order
-  });
-  return groups;
-}
-
-// The label of the newest dated session (or null), used to tag it in the picker.
-function latestSessionLabel() {
-  const groups = sessionGroups();
-  return groups.length ? groups[0].label : null;
-}
-
-// The entry pool a quiz should draw from: the day-picker selection if one is
-// active, otherwise the whole list. Everything downstream (launchMode, the
-// queue builders, confusables, etc.) goes through this.
-function activePool() {
-  return state.activeEntries && state.activeEntries.length ? state.activeEntries : state.entries;
-}
-
-// Builds the study pool from the chosen day labels plus `mixCount` extra words
-// drawn (weighted toward weak/flagged) from the days NOT chosen. If no labels
-// are chosen, the whole list is used.
-function buildDayPool(selectedLabels, mixCount) {
-  if (!selectedLabels.length) return state.entries.slice();
-
-  const chosen = new Set(selectedLabels);
-  const inSet = [];
-  const outSet = [];
-  state.entries.forEach((e) => {
-    const label = e.sessionLabel || "(undated)";
-    (chosen.has(label) ? inSet : outSet).push(e);
-  });
-
-  const extras = mixCount > 0 ? weightedShuffle(outSet).slice(0, mixCount) : [];
-  // Keep the picked days intact, then append the mixed-in extras.
-  return [...inSet, ...extras];
 }
 
 // ---------- init ----------
@@ -628,8 +636,6 @@ function renderLanguageList() {
 
 async function selectLanguage(lang) {
   state.currentLanguage = lang;
-  state.activeEntries = null; // reset any day filter from a previous language
-  state.randomOrder = false;
   try {
     const res = await fetch(`/api/words?languageId=${encodeURIComponent(lang.id)}`);
     const data = await res.json();
@@ -643,13 +649,13 @@ async function selectLanguage(lang) {
   }
   entriesChanged();
   resetBulkAdd();
-  refreshModeScreen();
   showScreen("mode");
 }
 
 function refreshModeScreen() {
   refreshShiftedBanner();
   refreshGraphCard();
+  renderHardWords();
   el("mode-lang-title").textContent = state.currentLanguage.name;
   const withSentence = state.entries.filter((e) => e.sentence).length;
   const confusableCount = confusableGroups(state.entries).reduce((sum, g) => sum + g.length, 0);
@@ -706,17 +712,7 @@ function bindStaticEvents() {
   });
 
   document.querySelectorAll(".mode-card").forEach((btn) => {
-    btn.addEventListener("click", () => openDayPicker(btn.dataset.mode));
-  });
-
-  el("day-start-btn").addEventListener("click", confirmDayPicker);
-  el("day-random-btn").addEventListener("click", startRandomDays);
-  el("day-cancel-btn").addEventListener("click", closeDayPicker);
-  el("day-select-all").addEventListener("click", () => setAllDayChecks(true));
-  el("day-select-none").addEventListener("click", () => setAllDayChecks(false));
-  el("day-select-latest").addEventListener("click", selectLatestDayOnly);
-  el("day-picker-overlay").addEventListener("click", (e) => {
-    if (e.target === el("day-picker-overlay")) closeDayPicker();
+    btn.addEventListener("click", () => launchMode(btn.dataset.mode));
   });
 
   el("flag-word-btn").addEventListener("click", toggleCurrentFlag);
@@ -794,7 +790,6 @@ function bindStaticEvents() {
   el("shifted-fix-btn").addEventListener("click", repairShiftedRows);
   el("go-to-graph").addEventListener("click", () => openGraph());
   el("back-to-modes-from-graph").addEventListener("click", () => {
-    refreshModeScreen();
     showScreen("mode");
   });
   el("graph-overview-btn").addEventListener("click", () => {
@@ -836,12 +831,10 @@ function bindStaticEvents() {
     el("wordbase-search").focus();
   });
   el("back-to-modes-from-wordbase").addEventListener("click", () => {
-    refreshModeScreen();
     showScreen("mode");
   });
   el("wordbase-search").addEventListener("input", renderWordbase);
   el("back-to-modes-from-add").addEventListener("click", () => {
-    refreshModeScreen();
     showScreen("mode");
   });
   el("add-form").addEventListener("submit", (e) => {
@@ -878,98 +871,17 @@ function bindStaticEvents() {
   bindGlobalPinyinPopupDismiss();
 }
 
-// ---------- day picker (shown before every mode) ----------
-
-// The mode waiting to launch once the learner confirms their day selection.
-let pendingMode = null;
-
-function openDayPicker(mode) {
-  if (!state.entries.length) {
-    alert("No words yet — add some characters first.");
-    return;
-  }
-  pendingMode = mode;
-  state.randomOrder = false;
-  renderDayList();
-  el("day-mix-count").value = "0";
-  el("day-picker-feedback").textContent = "";
-  el("day-picker-overlay").classList.remove("hidden");
-}
-
-function closeDayPicker() {
-  el("day-picker-overlay").classList.add("hidden");
-  pendingMode = null;
-}
-
-// Renders one checkbox row per session, newest first, defaulting to the newest
-// day checked.
-function renderDayList() {
-  const list = el("day-list");
-  list.innerHTML = "";
-  const groups = sessionGroups();
-  const latest = latestSessionLabel();
-
-  groups.forEach((g, i) => {
-    const row = document.createElement("label");
-    row.className = "day-row" + (g.label === latest ? " is-latest" : "");
-    const count = g.entries.length;
-    row.innerHTML =
-      `<input type="checkbox" class="day-check" value="${escapeAttr(g.label)}" ${i === 0 ? "checked" : ""}>` +
-      `<span class="day-label">${escapeHtml(g.label)}</span>` +
-      `<span class="day-count">${count} word${count === 1 ? "" : "s"}</span>`;
-    list.appendChild(row);
-  });
-}
-
 function escapeAttr(str) {
   return String(str).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-}
-
-function dayChecks() {
-  return [...document.querySelectorAll(".day-check")];
-}
-
-function setAllDayChecks(checked) {
-  dayChecks().forEach((c) => (c.checked = checked));
-}
-
-function selectLatestDayOnly() {
-  const latest = latestSessionLabel();
-  dayChecks().forEach((c) => (c.checked = c.value === latest));
-}
-
-function confirmDayPicker() {
-  const selected = dayChecks().filter((c) => c.checked).map((c) => c.value);
-  const mixCount = Math.max(0, Math.min(100, Math.round(Number(el("day-mix-count").value) || 0)));
-
-  const pool = buildDayPool(selected, mixCount);
-  if (!pool.length) {
-    el("day-picker-feedback").textContent = "That selection has no words — pick at least one day.";
-    return;
-  }
-
-  // Empty selection means "everything" — represent that as no filter so the
-  // normal recency/weighting behaves exactly as before.
-  state.activeEntries = selected.length ? pool : null;
-
-  const mode = pendingMode;
-  closeDayPicker();
-  launchMode(mode);
-}
-
-// Random: skip picking dates entirely — draw from the whole list, shuffled with
-// no recency bias, so you get an even mix across all days.
-function startRandomDays() {
-  state.activeEntries = shuffle(state.entries);
-  state.randomOrder = true;
-  const mode = pendingMode;
-  closeDayPicker();
-  launchMode(mode);
 }
 
 // ---------- mode launch (filters the pool per mode, then starts the quiz) ----------
 
 function launchMode(mode) {
+  if (!state.entries.length) {
+    alert("No words yet — add some words first.");
+    return;
+  }
   if ((mode === "listening" || mode === "dictation") && !speechSupported) {
     alert("This browser can't play speech (no speechSynthesis). Try Chrome or Edge.");
     return;
@@ -987,175 +899,50 @@ function launchMode(mode) {
   } else if (mode === "grammar") {
     startGrammar();
   } else if (mode === "confusables") {
-    const pool = confusableGroups(activePool()).flat();
+    const pool = confusableGroups(state.entries).flat();
     if (!pool.length) {
-      alert("No confusable pairs found in the selected days — pick more days, or add characters that share a pinyin.");
+      alert("No confusable pairs yet. Add characters that share a pinyin.");
       return;
     }
     beginQuiz(mode, pool);
   } else if (mode === "family") {
-    const pool = activePool().filter((e) => familyQuestionKinds(e).length);
+    const pool = state.entries.filter((e) => familyQuestionKinds(e).length);
     if (!pool.length) {
-      alert("None of the selected words share a component yet. Open the Character Map and link your characters first.");
+      alert("None of your words share a component yet. Open the Character Map and link your characters first.");
       return;
     }
     beginQuiz(mode, pool);
   } else if (mode === "context") {
-    const pool = activePool().filter((e) => usableContexts(e).length);
+    const pool = state.entries.filter((e) => usableContexts(e).length);
     if (!pool.length) {
-      alert("None of the selected words have a sentence yet. Add some with a lesson text on the add screen.");
+      alert("None of your words have a sentence yet. Add some with a lesson text on the add screen.");
       return;
     }
     beginQuiz(mode, pool);
   } else if (mode === "sentence") {
     // Each question is a freshly generated sentence built around 1-2 of the
-    // learner's words: one cycled through the newest words (so each new word
-    // gets its turn instead of the same one repeating), sometimes plus one
-    // drawn from the active pool.
-    const pool = activePool();
-    const recentCycle = shuffle(dayAwareRecentEntries(pool));
-    const anyCycle = weightedShuffle(pool);
+    // learner's words: one cycled through the priority words (so each gets its
+    // turn instead of the same one repeating), sometimes plus any other word.
+    const priority = pickStudyWords(state.entries, SENTENCE_SESSION_LENGTH);
+    const anyCycle = shuffle(state.entries);
     const placeholders = Array.from({ length: SENTENCE_SESSION_LENGTH }, (_, i) => {
-      const words = [];
-      if (recentCycle.length) words.push(recentCycle[i % recentCycle.length]);
-      const extra = anyCycle.length ? anyCycle[i % anyCycle.length] : null;
-      if (extra && !words.includes(extra) && (!words.length || Math.random() < 0.6)) words.push(extra);
+      const words = [priority[i % priority.length]];
+      const extra = anyCycle[i % anyCycle.length];
+      if (extra.char !== words[0].char && Math.random() < 0.6) words.push(extra);
       return { id: i, words: words.map((w) => ({ char: w.char, pinyin: w.pinyin })) };
     });
     beginQuiz(mode, placeholders, { skipCap: true });
   } else {
-    beginQuiz(mode, activePool());
+    beginQuiz(mode, state.entries);
   }
-}
-
-// Recent entries within a specific pool — if the pool is a day selection, every
-// word in it counts as "recent" (there's no newer day to compare against);
-// otherwise fall back to the global recent-session notion.
-function dayAwareRecentEntries(pool) {
-  if (state.activeEntries && state.activeEntries.length) return pool.slice();
-  return recentEntries();
 }
 
 // ---------- quiz setup ----------
 
-function weightedShuffle(entries, weightFn) {
-  const maxIdx = maxSessionIndex(state.entries);
-  const weigh = weightFn || ((e) => computeWeight(e, maxIdx));
-  const withWeight = entries.map((e) => ({ e, w: weigh(e) }));
-  const result = [];
-  const pool = [...withWeight];
-  while (pool.length) {
-    const total = pool.reduce((sum, item) => sum + item.w, 0);
-    let r = Math.random() * total;
-    let i = 0;
-    while (r > pool[i].w) {
-      r -= pool[i].w;
-      i++;
-    }
-    result.push(pool[i].e);
-    pool.splice(i, 1);
-  }
-  return result;
-}
-
-// Share of a capped session reserved for each bucket; the rest goes to older
-// words you know, least-recently-seen first. Unused share spills over.
-const RECENT_SHARE = 0.4;
-const WEAK_SHARE = 0.4;
-
-// Builds a capped session from explicit buckets instead of one weighted draw
-// over the whole list — with a long list, 150 old words at weight ~1 would
-// otherwise still outvote 15 new words at weight ~5.
-function buildStudyQueue(entries, cap) {
-  if (entries.length <= cap) return weightedShuffle(entries);
-  const maxIdx = maxSessionIndex(entries);
-  const recent = [];
-  const weak = [];
-  const rest = [];
-  entries.forEach((e) => {
-    if (isRecentEntry(e, maxIdx)) recent.push(e);
-    else if (isWeak(statFor(e.char)) || isBoosted(statFor(e.char))) weak.push(e);
-    else rest.push(e);
-  });
-
-  const recentPicks = weightedShuffle(recent);
-  const weakPicks = weightedShuffle(weak);
-  const restPicks = weightedShuffle(rest, reviewWeight);
-  const nRecent = Math.round(cap * RECENT_SHARE);
-  const nWeak = Math.round(cap * WEAK_SHARE);
-  const picked = [
-    ...recentPicks.slice(0, nRecent),
-    ...weakPicks.slice(0, nWeak),
-    ...restPicks.slice(0, cap - nRecent - nWeak),
-  ];
-  // Top up from whatever buckets still have words, new and weak first.
-  const leftovers = [
-    ...recentPicks.slice(nRecent),
-    ...weakPicks.slice(nWeak),
-    ...restPicks.slice(cap - nRecent - nWeak),
-  ];
-  for (const e of leftovers) {
-    if (picked.length >= cap) break;
-    picked.push(e);
-  }
-  return shuffle(picked);
-}
-
-// Fewest older words mixed into a flashcard run, even when the latest date
-// alone already fills the session.
-const FLASHCARD_MIN_EXTRAS = 5;
-
-// The date (session label) words were most recently added on. Labels are
-// YYYY-MM-DD, so they compare as strings; non-date labels fall back to the
-// newest session in sheet order.
-function latestSessionEntries(entries) {
-  const dated = entries.filter((e) => /^\d{4}-\d{2}-\d{2}$/.test(e.sessionLabel || ""));
-  if (dated.length) {
-    const latest = dated.reduce((max, e) => (e.sessionLabel > max ? e.sessionLabel : max), "");
-    return entries.filter((e) => e.sessionLabel === latest);
-  }
-  const maxIdx = maxSessionIndex(entries);
-  return maxIdx >= 0 ? entries.filter((e) => e.sessionIndex === maxIdx) : [];
-}
-
-// Flashcards always include every word from the latest date, then top up to
-// the session cap with flagged/weak words first and older words after.
-function buildFlashcardQueue(entries, cap) {
-  const latest = latestSessionEntries(entries);
-  const latestSet = new Set(latest);
-  const flagged = [];
-  const weak = [];
-  const rest = [];
-  entries.forEach((e) => {
-    if (latestSet.has(e)) return;
-    const rec = statFor(e.char);
-    if (rec && rec.flagged) flagged.push(e);
-    else if (isWeak(rec) || isBoosted(rec)) weak.push(e);
-    else rest.push(e);
-  });
-
-  const nExtras = Math.max(cap - latest.length, FLASHCARD_MIN_EXTRAS);
-  // Half the extras go to flagged/weak words, the rest to older ones; either
-  // side's unused share spills over to the other.
-  const struggling = [...weightedShuffle(flagged), ...weightedShuffle(weak)];
-  const older = weightedShuffle(rest, reviewWeight);
-  const nStruggling = Math.min(struggling.length, Math.max(Math.ceil(nExtras / 2), nExtras - older.length));
-  const extras = [...struggling.slice(0, nStruggling), ...older.slice(0, nExtras - nStruggling)];
-  return shuffle([...latest, ...extras]);
-}
-
 function beginQuiz(mode, entries, { skipCap = false } = {}) {
   if (!entries.length) return;
   const studyAll = skipCap || el("study-all-toggle").checked;
-  // Random mode: an even, unweighted shuffle across all days (capped), with no
-  // recency/weakness bias — the point is a surprise mix, not smart review.
-  const queue = state.randomOrder
-    ? shuffle(entries).slice(0, skipCap ? entries.length : SESSION_CAP)
-    : studyAll
-      ? weightedShuffle(entries)
-      : mode === "flashcard"
-        ? buildFlashcardQueue(entries, SESSION_CAP)
-        : buildStudyQueue(entries, SESSION_CAP);
+  const queue = mode === "sentence" ? entries : studyAll ? hardestFirst(uniqueWords(entries)) : pickStudyWords(entries, SESSION_CAP);
 
   state.mode = mode;
   state.queue = queue;
@@ -1348,6 +1135,7 @@ function pinyinAnswerMatches(input, expected) {
 
 function flipFlashcard() {
   const entry = currentEntry();
+  state.flipMs = Date.now() - state.questionStart; // time spent trying to remember
   el("flashcard-answer").textContent = entry.pinyin;
   if (entry.sentence) {
     el("flashcard-sentence").innerHTML = sentenceHighlightHTML(entry);
@@ -1491,7 +1279,7 @@ const RELEARN_GAP = 4;
 
 function answerFlashcard(known) {
   const entry = currentEntry();
-  recordResult(state.currentLanguage.id, entry.char, known);
+  recordResult(state.currentLanguage.id, entry.char, known, null, state.flipMs);
   if (known) {
     state.correctCount++;
   } else {
@@ -1545,10 +1333,9 @@ function answerWriting(known) {
 
 function wordbaseStatus(entry) {
   const rec = statFor(entry.char);
-  if (rec && rec.flagged) return "⚑ flagged";
+  if (rec && rec.flagged) return "⚑ flagged as hard";
   if (!rec || !rec.seen) return "not practiced yet";
-  const level = rememberingLevel(rec);
-  return isWeak(rec) ? `weak (${level}%)` : `remembered (${level}%)`;
+  return isHard(rec) ? `hard for you (${hardReason(rec)})` : `remembered (${rec.seen - rec.wrong}/${rec.seen} right)`;
 }
 
 function renderWordbase() {
@@ -1638,23 +1425,52 @@ function escapeHtml(str) {
 // speak-along highlighter can map spoken character offsets back to the DOM.
 let currentStoryText = "";
 
-// Each story gets a fresh random handful of words rather than the same list
-// every time: up to STORY_FOCUS_MAX "focus" words from the newest sessions
-// (the model is told to use all of them), topped up with a weighted-random
-// mix from the whole list (favoring weak words). Longer stories get more.
-const STORY_FOCUS_MAX = 5;
+// Each story gets a few of the words you find hardest (the model is told to use
+// all of them) plus a random mix of the rest. Longer stories get more.
+const STORY_FOCUS_MAX = 6;
 
 function pickStoryWords(length) {
-  const pool = activePool();
   const toWord = (e, focus) => ({ char: e.char, pinyin: e.pinyin, focus });
-  const recent = dayAwareRecentEntries(pool).filter((e) => pool.includes(e));
-  if (el("study-all-toggle").checked) {
-    return pool.map((e) => toWord(e, recent.includes(e)));
-  }
-  const target = Math.min(pool.length, Math.max(6, Math.min(16, length * 2 + 2)));
-  const focus = shuffle(recent).slice(0, Math.min(STORY_FOCUS_MAX, Math.ceil(target / 2)));
-  const others = weightedShuffle(pool.filter((e) => !focus.includes(e))).slice(0, target - focus.length);
+  const words = uniqueWords(state.entries);
+  if (el("study-all-toggle").checked) return words.map((e) => toWord(e, isHard(statFor(e.char))));
+  const target = Math.min(words.length, Math.max(6, Math.min(18, length + 4)));
+  const focus = pickFocusWords(Math.min(STORY_FOCUS_MAX, Math.ceil(target / 2)));
+  const others = shuffle(words.filter((e) => !focus.some((f) => f.char === e.char))).slice(0, target - focus.length);
   return [...focus.map((e) => toWord(e, true)), ...others.map((e) => toWord(e, false))];
+}
+
+// Remembered story settings. The level is also used by Sentence Builder and
+// dictation, which have no level control of their own.
+const STORY_PREFS_KEY = "lang-learner-story-prefs";
+const STORY_PREF_FIELDS = ["story-format", "story-word-source", "story-hsk", "story-length"];
+
+function loadStoryPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(STORY_PREFS_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStoryPrefs() {
+  localStorage.setItem(STORY_PREFS_KEY, JSON.stringify(Object.fromEntries(STORY_PREF_FIELDS.map((id) => [id, el(id).value]))));
+}
+
+function studyLevel() {
+  return Number(loadStoryPrefs()["story-hsk"]) || 3;
+}
+
+// "genre: premise" of the latest stories, sent along so the next one differs.
+const STORY_HISTORY_KEY = "lang-learner-story-history";
+const STORY_HISTORY_MAX = 12;
+
+function loadStoryHistory() {
+  try {
+    const list = JSON.parse(localStorage.getItem(STORY_HISTORY_KEY));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
 }
 
 function startReviewStory() {
@@ -1663,14 +1479,15 @@ function startReviewStory() {
   el("speak-story-btn").disabled = true;
   el("pinyin-practice-btn").disabled = true;
   resetPinyinPractice();
-  el("story-text").textContent = "Choose a difficulty and length, then generate a story.";
-  const n = activePool().length;
-  const scoped = state.activeEntries && state.activeEntries.length ? " from the days you picked" : "";
-  el("story-word-count").textContent = n
-    ? el("study-all-toggle").checked
-      ? `Each story tries to use all ${n} words${scoped}`
-      : `Each story picks a fresh mix of your ${n} words${scoped}`
-    : "";
+  const prefs = loadStoryPrefs();
+  STORY_PREF_FIELDS.forEach((id) => prefs[id] && (el(id).value = prefs[id]));
+  updateStoryLengthLabel();
+  el("story-title").classList.add("hidden");
+  el("story-text").textContent = "Press Generate for a surprise, or say what you'd like to read about.";
+  const n = uniqueWords(state.entries).length;
+  el("story-word-count").textContent = el("study-all-toggle").checked
+    ? `Each story tries to use all ${n} words`
+    : "Each story is built around words you find hard, plus a random mix of the rest";
   showScreen("story");
 }
 
@@ -1694,18 +1511,31 @@ async function generateReviewStory() {
   }
 
   const hskLevel = Number(el("story-hsk").value) || 3;
-  const length = Number(el("story-length").value) || 5;
+  const length = Number(el("story-length").value) || 8;
   const words = freestyle ? [] : pickStoryWords(length);
   const format = el("story-format").value === "conversation" ? "conversation" : "story";
   const wordSource = freestyle ? "freestyle" : "vocab";
+  const history = loadStoryHistory();
+  saveStoryPrefs();
+  el("story-title").classList.add("hidden");
 
   textEl.textContent = format === "conversation" ? "Generating your conversation..." : "Generating your story...";
   el("speak-story-btn").disabled = true;
   btn.disabled = true;
 
   try {
-    const data = await callBridge("/api/generate-review-story", { words, hskLevel, length, format, wordSource });
+    const data = await callBridge("/api/generate-review-story", {
+      words, hskLevel, length, format, wordSource, wish: el("story-wish").value.trim(), avoid: history,
+    });
     renderReviewStory(data.story);
+    if (data.title) {
+      el("story-title").innerHTML = `<b>${escapeHtml(data.title)}</b><span>${escapeHtml(data.genre || "")}</span>`;
+      el("story-title").classList.remove("hidden");
+    }
+    if (data.premise) {
+      const latest = [...history, `${data.genre}: ${data.premise}`.slice(0, 200)].slice(-STORY_HISTORY_MAX);
+      localStorage.setItem(STORY_HISTORY_KEY, JSON.stringify(latest));
+    }
     if (freestyle) {
       // Count distinct learned words that happen to show up in the text.
       const known = new Set(state.entries.map((e) => e.char).filter((c) => c && data.story.includes(c)));
@@ -1715,7 +1545,7 @@ async function generateReviewStory() {
       const skippedFocus = words.filter((w) => w.focus && !data.story.includes(w.char));
       el("story-word-count").textContent =
         `Used ${used.length} of ${words.length} picked words` +
-        (skippedFocus.length ? ` · new words it skipped: ${skippedFocus.map((w) => w.char).join(" ")}` : "");
+        (skippedFocus.length ? ` · hard words it skipped: ${skippedFocus.map((w) => w.char).join(" ")}` : "");
     }
   } catch (err) {
     textEl.textContent = `Couldn't generate a story: ${err.message}`;
@@ -2118,13 +1948,10 @@ function weakPatterns() {
   return Object.keys(langStats).filter((p) => langStats[p].errEma >= 0.3);
 }
 
-// 1-2 of the newest words plus one from the whole list (weighted toward weak
-// ones) — few enough that a short paragraph can use them all naturally.
+// 2-3 of the words you find hardest — few enough that a short paragraph can use
+// them all naturally.
 function pickComposeWords() {
-  const pool = activePool();
-  const focus = shuffle(dayAwareRecentEntries(pool).filter((e) => pool.includes(e))).slice(0, Math.random() < 0.5 ? 1 : 2);
-  const others = weightedShuffle(pool.filter((e) => !focus.includes(e)));
-  return [...focus, ...others.slice(0, focus.length ? 1 : 2)].map((e) => ({ char: e.char, pinyin: e.pinyin }));
+  return pickFocusWords(Math.random() < 0.5 ? 2 : 3).map((e) => ({ char: e.char, pinyin: e.pinyin }));
 }
 
 // Grammar Practice reuses the writing screen: same grader and pattern stats,
@@ -2180,23 +2007,25 @@ function grammarItems() {
 }
 
 // Favors structures you keep getting wrong, ones you haven't practiced yet,
-// and ones that came with your newest words; never the same one twice in a row.
+// and ones that came with words you find hard; never the same one twice in a row.
 function pickGrammarItem() {
   let items = grammarItems();
   if (items.length > 1) items = items.filter((it) => it.pattern !== lastGrammarPattern);
   if (!items.length) return null;
   const langStats = loadGrammarStats()[state.currentLanguage.id] || {};
-  const latest = new Set(latestSessionEntries(state.entries));
+  const hardestOf = (it) => Math.max(...it.entries.map((e) => hardness(statFor(e.char))));
   const weigh = (it) => {
     const rec = langStats[it.pattern];
     let w = 1;
     if (!rec) w += 3;
     else w += rec.errEma * 6;
-    if (it.entries.some((e) => latest.has(e))) w += 4;
-    else if (it.entries.some((e) => isRecentEntry(e))) w += 2;
+    w += hardestOf(it) / 25;
     return w;
   };
-  const item = weightedShuffle(items, weigh)[0];
+  // Weighted draw.
+  const weights = items.map(weigh);
+  let r = Math.random() * weights.reduce((a, b) => a + b, 0);
+  const item = items.find((_, i) => (r -= weights[i]) <= 0) || items[items.length - 1];
   lastGrammarPattern = item.pattern;
   return item;
 }
@@ -2269,8 +2098,8 @@ async function newComposeTask() {
         "No grammar structures saved yet — press “Scan old words for grammar”, or add new words (they're scanned automatically).";
       return;
     }
-    // The word the structure came from — the newest one if several share it.
-    const source = grammarItem.entries.reduce((a, b) => (b.sessionIndex > a.sessionIndex ? b : a));
+    // The word the structure came from — the hardest one if several share it.
+    const source = hardestFirst(grammarItem.entries)[0];
     words = [{ char: source.char, pinyin: source.pinyin }];
   } else {
     words = pickComposeWords();
@@ -2777,8 +2606,7 @@ async function annotateWords(words, onProgress = () => {}) {
 async function saveWords(words) {
   const before = currentGraph();
   const data = await callServer("/api/add-words", { languageId: state.currentLanguage.id, words });
-  const sessionIndex = maxSessionIndex(state.entries) + (data.newSession ? 1 : 0);
-  data.added.forEach((e) => state.entries.push({ ...e, sessionIndex }));
+  state.entries.push(...data.added);
   data.updated.forEach(({ char, contexts }) =>
     state.entries.filter((e) => e.char === char).forEach((e) => (e.contexts = contexts))
   );
@@ -3074,7 +2902,7 @@ function nodeColor(n) {
   // A character seen only inside words takes the best of those words.
   const recs = (n.entry ? [n.entry] : nodeEntries(n)).map((e) => statFor(e.char)).filter((r) => r && (r.seen || r.flagged));
   if (!recs.length) return color("--subtle");
-  return color(recs.every(isWeak) ? "--bad" : "--good");
+  return color(recs.every(isHard) ? "--bad" : "--good");
 }
 
 function openGraph(id) {
@@ -3164,7 +2992,6 @@ function renderGraphDetail() {
     (practice.length > 1 ? `<button type="button" class="primary-btn" id="graph-practice-btn">Practice this family (${practice.length})</button>` : "");
   if (practice.length > 1) {
     el("graph-practice-btn").addEventListener("click", () => {
-      state.randomOrder = false;
       beginQuiz("family", practice.slice(0, SESSION_CAP), { skipCap: true });
     });
   }
@@ -3423,7 +3250,7 @@ function choose(btn, chosen, correct, entry) {
     if (b.textContent === correct) b.classList.add("correct");
     else if (b === btn) b.classList.add("incorrect");
   });
-  recordResult(state.currentLanguage.id, entry.char, known);
+  recordResult(state.currentLanguage.id, entry.char, known, null, recallTime());
   if (known) state.correctCount++;
   else state.missed.push(entry);
   if (state.mode === "listening") {
@@ -3546,6 +3373,7 @@ async function renderSentenceBuilder(entry) {
     const data = await callBridge("/api/generate-practice-sentence", {
       words: entry.words || [],
       avoid: loadSentenceHistory().slice(-15),
+      hskLevel: studyLevel(),
     });
     sentence = data.sentence;
     chunks = data.chunks;
@@ -3821,12 +3649,11 @@ function stripForDictation(str) {
 }
 
 const DICTATION_SENTENCES = 6;
-const DICTATION_HSK = 3;
 
 // Generates one paragraph from the learner's own vocab (via the local bridge),
 // splits it into sentences, and runs them as the quiz queue, in order.
 async function startDictation() {
-  if (!activePool().length) {
+  if (!state.entries.length) {
     alert("No words to build a paragraph from yet. Add some characters first.");
     return;
   }
@@ -3844,13 +3671,13 @@ async function startDictation() {
   el("quiz-prompt").textContent = "🎙️";
   setSubprompt("Writing a paragraph from your vocab…");
 
-  const pool = activePool();
-  const focusSet = new Set(shuffle(dayAwareRecentEntries(pool)).slice(0, STORY_FOCUS_MAX));
+  const pool = uniqueWords(state.entries);
+  const focusSet = new Set(pickFocusWords(STORY_FOCUS_MAX));
   const words = pool.map((e) => ({ char: e.char, pinyin: e.pinyin, focus: focusSet.has(e) }));
   try {
     const data = await callBridge("/api/generate-review-story", {
       words,
-      hskLevel: DICTATION_HSK,
+      hskLevel: studyLevel(),
       length: DICTATION_SENTENCES,
       format: "story",
       wordSource: "vocab",
