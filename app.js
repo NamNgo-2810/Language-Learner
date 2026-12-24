@@ -164,14 +164,219 @@ function saveStats(stats) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(stats));
 }
 
+// ---------- progress sync ----------
+// The sheet holds the real history (answers, flags, lookups, grammar results,
+// daily reviews and goal), so every device sees it. localStorage is a working
+// copy: changes land there first and are sent a few seconds later, or when
+// the page is left; what other devices did comes back with each sync. Without
+// a connection the changes wait here. See progress.js for how copies merge.
+
+const SYNC_KEY = "lang-learner-sync-v1"; // { device, langs: { mandarin: { joined, dirty: { id: 1 } } } }
+const SYNC_DELAY_MS = 6000;
+const SYNC_RETRY_MS = 60000;
+const SYNC_REFRESH_MS = 60000; // coming back to the tab after this long fetches again
+
+const sync = { running: null, again: false, timer: null, lastOk: 0, error: "" };
+
+function loadSyncMeta() {
+  let meta;
+  try {
+    meta = JSON.parse(localStorage.getItem(SYNC_KEY));
+  } catch {
+    meta = null;
+  }
+  if (!meta || !meta.device) {
+    const random = [...crypto.getRandomValues(new Uint8Array(10))].map((n) => (n % 36).toString(36)).join("");
+    meta = { device: random, langs: {} };
+    saveSyncMeta(meta);
+  }
+  return meta;
+}
+
+function saveSyncMeta(meta) {
+  localStorage.setItem(SYNC_KEY, JSON.stringify(meta));
+}
+
+const syncId = (kind, key) => `${kind}\t${key}`;
+
+// Marks records of the current language as changed and schedules a sync.
+function markDirty(...ids) {
+  if (!state.currentLanguage) return;
+  const meta = loadSyncMeta();
+  const lang = (meta.langs[state.currentLanguage.id] = meta.langs[state.currentLanguage.id] || {});
+  lang.dirty = lang.dirty || {};
+  ids.forEach((id) => (lang.dirty[id] = 1));
+  saveSyncMeta(meta);
+  scheduleSync(SYNC_DELAY_MS);
+}
+
+function scheduleSync(delay) {
+  clearTimeout(sync.timer);
+  sync.timer = setTimeout(() => syncProgress(), delay);
+}
+
+// Stamps a record that's about to be saved. Always later than the version it
+// replaces, even if another device's clock runs ahead.
+function touch(rec) {
+  rec.at = Math.max(Date.now(), (rec.at || 0) + 1);
+}
+
+// Everything this device knows, as Map(id -> { kind, key, data }).
+function localRecords(languageId) {
+  const records = new Map();
+  const add = (kind, key, data) => records.set(syncId(kind, key), { kind, key, data });
+  // Records from before syncing have no `at`.
+  const stamped = (rec) => ({ ...rec, at: rec.at || rec.lastSeen || 1 });
+  Object.entries(loadStats()[languageId] || {}).forEach(([char, rec]) => add("word", char, stamped(rec)));
+  Object.entries(loadGrammarStats()[languageId] || {}).forEach(([p, rec]) => add("grammar", p, stamped(rec)));
+  Object.entries(loadActivity()).forEach(([day, data]) => add("day", day, data));
+  const goal = Number(localStorage.getItem(DAILY_GOAL_KEY));
+  if (goal > 0) add("setting", "dailyGoal", { value: goal, at: Number(localStorage.getItem(DAILY_GOAL_AT_KEY)) || 1 });
+  return records;
+}
+
+// Takes over whatever the server has that's newer. Returns the ids where this
+// device is ahead, which need sending (again).
+function applyRecords(languageId, incoming) {
+  const local = localRecords(languageId);
+  const ahead = new Set(local.keys());
+  const stats = loadStats();
+  const grammar = loadGrammarStats();
+  const activity = loadActivity();
+  const words = (stats[languageId] = stats[languageId] || {});
+  const patterns = (grammar[languageId] = grammar[languageId] || {});
+  const { device } = loadSyncMeta();
+
+  incoming.forEach(({ kind, key, data }) => {
+    const id = syncId(kind, key);
+    const mine = local.get(id);
+    if (kind === "day") {
+      const parts = { ...data.parts };
+      Object.entries(mine ? mine.data.parts : {}).forEach(([d, n]) => (parts[d] = Math.max(parts[d] || 0, n)));
+      activity[key] = { parts, met: Boolean(data.met || (mine && mine.data.met)) };
+      // Only this device's own count is ours to send.
+      if ((parts[device] || 0) <= (data.parts[device] || 0) && activity[key].met === data.met) ahead.delete(id);
+      return;
+    }
+    if (mine && mine.data.at > data.at) return;
+    ahead.delete(id);
+    if (kind === "word") words[key] = data;
+    else if (kind === "grammar") patterns[key] = data;
+    else if (kind === "setting" && key === "dailyGoal") {
+      localStorage.setItem(DAILY_GOAL_KEY, String(data.value));
+      localStorage.setItem(DAILY_GOAL_AT_KEY, String(data.at));
+    }
+  });
+
+  // Two devices can reach the goal together without either doing so alone.
+  const today = activity[localDateKey()];
+  if (today && !today.met && reviewsOn(today) >= dailyGoal()) {
+    today.met = true;
+    ahead.add(syncId("day", localDateKey()));
+  }
+  saveStats(stats);
+  localStorage.setItem(GRAMMAR_STATS_KEY, JSON.stringify(grammar));
+  saveActivity(activity);
+  return ahead;
+}
+
+// Sends what changed and takes in what other devices did. Never throws;
+// failures are shown on the mode screen and retried.
+function syncProgress() {
+  if (!state.currentLanguage) return Promise.resolve();
+  if (sync.running) {
+    sync.again = true;
+    return sync.running;
+  }
+  clearTimeout(sync.timer);
+  sync.running = runSync(state.currentLanguage.id)
+    .then((moreToSend) => {
+      sync.error = "";
+      sync.lastOk = Date.now();
+      if (moreToSend || sync.again) scheduleSync(SYNC_DELAY_MS);
+    })
+    .catch((err) => {
+      sync.error = err.message;
+      scheduleSync(SYNC_RETRY_MS);
+    })
+    .finally(() => {
+      sync.running = null;
+      sync.again = false;
+      renderSyncStatus();
+    });
+  renderSyncStatus();
+  return sync.running;
+}
+
+function syncPayload(languageId) {
+  const meta = loadSyncMeta();
+  const lang = meta.langs[languageId] || {};
+  const local = localRecords(languageId);
+  // The first time, this device's whole history from before syncing goes along.
+  const ids = lang.joined ? Object.keys(lang.dirty || {}) : [...local.keys()];
+  return { languageId, device: meta.device, first: !lang.joined, records: ids.map((id) => local.get(id)).filter(Boolean) };
+}
+
+async function runSync(languageId) {
+  const payload = syncPayload(languageId);
+  const { records } = await callServer("/api/progress", payload);
+  const ahead = applyRecords(languageId, records);
+  const meta = loadSyncMeta();
+  meta.langs[languageId] = { joined: true, dirty: Object.fromEntries([...ahead].map((id) => [id, 1])) };
+  saveSyncMeta(meta);
+  if (state.currentLanguage && state.currentLanguage.id === languageId) {
+    renderDailyProgress();
+    if (!el("screen-mode").classList.contains("hidden")) renderHardWords();
+  }
+  // Something the server didn't take even though it was just sent can wait.
+  const sent = new Set(payload.records.map((r) => syncId(r.kind, r.key)));
+  return [...ahead].some((id) => !sent.has(id));
+}
+
+// The page may be about to close: send without waiting for the answer. The
+// changes stay marked as unsent, and sending them twice does no harm.
+function flushProgress() {
+  if (!state.currentLanguage) return;
+  const payload = syncPayload(state.currentLanguage.id);
+  if (payload.first || !payload.records.length) return;
+  const body = JSON.stringify(payload);
+  if (body.length > 20000) return; // browsers cap these; it goes out next time
+  fetch("/api/progress", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
+}
+
+function renderSyncStatus() {
+  const text = sync.error
+    ? `Progress is only saved on this device for now: ${sync.error}`
+    : sync.running && !sync.lastOk
+      ? "Loading your progress from the sheet…"
+      : sync.lastOk
+        ? "Progress is saved in your sheet and shared between your devices"
+        : "";
+  el("sync-status").textContent = text;
+  el("sync-status").classList.toggle("incorrect", Boolean(sync.error));
+  el("sync-retry").classList.toggle("hidden", !sync.error);
+}
+
+function bindSyncEvents() {
+  el("sync-retry").addEventListener("click", () => syncProgress());
+  window.addEventListener("online", () => sync.error && syncProgress());
+  window.addEventListener("pagehide", flushProgress);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushProgress();
+    else if (Date.now() - sync.lastOk > SYNC_REFRESH_MS) syncProgress();
+  });
+}
+
 // ---------- daily goal & streak ----------
 // Every answered question (any mode, any language) counts as one review for
 // today. A day keeps the streak alive once its review count reaches the daily
 // goal; `met` is stored per day so changing the goal later doesn't rewrite
-// past days. Stored as { "YYYY-MM-DD": { n, met } } in local time.
+// past days. Stored as { "YYYY-MM-DD": { parts: { device: reviews }, met } } in
+// local time: a count per device, so studying on two of them adds up.
 
 const ACTIVITY_KEY = "lang-learner-activity-v1";
 const DAILY_GOAL_KEY = "lang-learner-daily-goal";
+const DAILY_GOAL_AT_KEY = "lang-learner-daily-goal-at"; // when it was last changed
 const DEFAULT_DAILY_GOAL = 20;
 const MIN_DAILY_GOAL = 5;
 const MAX_DAILY_GOAL = 500;
@@ -190,11 +395,22 @@ function dateFromKey(key) {
 }
 
 function loadActivity() {
+  let activity;
   try {
-    return JSON.parse(localStorage.getItem(ACTIVITY_KEY)) || {};
+    activity = JSON.parse(localStorage.getItem(ACTIVITY_KEY)) || {};
   } catch {
-    return {};
+    activity = {};
   }
+  // Days from before syncing are { n, met }.
+  Object.keys(activity).forEach((key) => {
+    const day = activity[key];
+    if (!day.parts) activity[key] = { parts: { [loadSyncMeta().device]: day.n || 0 }, met: Boolean(day.met) };
+  });
+  return activity;
+}
+
+function reviewsOn(day) {
+  return day ? Object.values(day.parts).reduce((a, b) => a + b, 0) : 0;
 }
 
 function saveActivity(activity) {
@@ -210,13 +426,15 @@ function dailyGoal() {
 function setDailyGoal(value) {
   const n = Math.max(MIN_DAILY_GOAL, Math.min(MAX_DAILY_GOAL, Math.round(Number(value) || DEFAULT_DAILY_GOAL)));
   localStorage.setItem(DAILY_GOAL_KEY, String(n));
+  localStorage.setItem(DAILY_GOAL_AT_KEY, String(Date.now()));
   // Lowering the goal below today's count completes today right away.
   const activity = loadActivity();
   const today = activity[localDateKey()];
-  if (today && !today.met && today.n >= n) {
+  if (today && !today.met && reviewsOn(today) >= n) {
     today.met = true;
     saveActivity(activity);
   }
+  markDirty(syncId("setting", "dailyGoal"), syncId("day", localDateKey()));
   renderDailyProgress();
 }
 
@@ -252,12 +470,14 @@ function bestStreak(activity = loadActivity()) {
 function logActivity() {
   const activity = loadActivity();
   const key = localDateKey();
-  const day = activity[key] || { n: 0, met: false };
-  day.n += 1;
-  const justMet = !day.met && day.n >= dailyGoal();
+  const day = activity[key] || { parts: {}, met: false };
+  const { device } = loadSyncMeta();
+  day.parts[device] = (day.parts[device] || 0) + 1;
+  const justMet = !day.met && reviewsOn(day) >= dailyGoal();
   if (justMet) day.met = true;
   activity[key] = day;
   saveActivity(activity);
+  markDirty(syncId("day", key));
   renderDailyProgress();
   if (justMet) showToast(`🎉 Daily goal reached! 🔥 ${currentStreak(activity)}-day streak`);
 }
@@ -266,7 +486,8 @@ function logActivity() {
 function renderDailyProgress() {
   const activity = loadActivity();
   const goal = dailyGoal();
-  const today = activity[localDateKey()] || { n: 0, met: false };
+  const day = activity[localDateKey()];
+  const today = { n: reviewsOn(day), met: Boolean(day && day.met) };
   const streak = currentStreak(activity);
   const best = bestStreak(activity);
 
@@ -349,9 +570,16 @@ function recordResult(languageId, char, known, elapsedMs, recallMs = elapsedMs) 
 
   rec.lastSeen = Date.now();
   stats[languageId][char] = rec;
-  if (known) delete rec.boostUntil;
-  else boostLookAlikes(stats[languageId], char);
+  let boosted = [];
+  if (known) {
+    delete rec.boostUntil;
+    delete rec.lookPending;
+  } else {
+    boosted = boostLookAlikes(stats[languageId], char);
+  }
+  touch(rec);
   saveStats(stats);
+  markDirty(...[char, ...boosted].map((c) => syncId("word", c)));
   logActivity();
 }
 
@@ -395,11 +623,14 @@ function boostLookAlikes(langStats, char) {
       state.entries.find((e) => e.char === sibling) || state.entries.find((e) => e.char.includes(sibling));
     if (entry && entry.char !== char && !targets.includes(entry.char)) targets.push(entry.char);
   });
-  targets.slice(0, BOOST_WORDS).forEach((target) => {
+  const boosted = targets.slice(0, BOOST_WORDS);
+  boosted.forEach((target) => {
     const rec = langStats[target] || { seen: 0, wrong: 0 };
     rec.boostUntil = Date.now() + BOOST_DAYS * 86400000;
+    touch(rec);
     langStats[target] = rec;
   });
+  return boosted;
 }
 
 function isBoosted(rec) {
@@ -412,8 +643,8 @@ function statFor(char) {
 }
 
 // A learner-set "I don't really remember this" flag, independent of the
-// auto-tracked accuracy/speed stats. Persisted the same way (localStorage,
-// per language) so it survives across sessions until the learner unflags it.
+// auto-tracked accuracy/speed stats. Kept (and synced) with them until the
+// learner unflags it.
 function isFlagged(char) {
   const rec = statFor(char);
   return Boolean(rec && rec.flagged);
@@ -424,8 +655,30 @@ function setFlagged(char, flagged) {
   stats[state.currentLanguage.id] = stats[state.currentLanguage.id] || {};
   const rec = stats[state.currentLanguage.id][char] || { seen: 0, wrong: 0 };
   rec.flagged = flagged;
+  touch(rec);
   stats[state.currentLanguage.id][char] = rec;
   saveStats(stats);
+  markDirty(syncId("word", char));
+}
+
+// Looking a word up means you weren't sure of it, so learned words you look up
+// come back for review until you answer them correctly. Words you haven't added
+// are remembered too, for the lookup screen. Checking the same word again
+// within the hour is the same doubt, not a new one.
+const LOOKUP_REPEAT_MS = 3600000;
+
+function recordLookup(word) {
+  const stats = loadStats();
+  const langStats = (stats[state.currentLanguage.id] = stats[state.currentLanguage.id] || {});
+  const rec = langStats[word] || { seen: 0, wrong: 0 };
+  if (rec.lookedUpAt && Date.now() - rec.lookedUpAt < LOOKUP_REPEAT_MS) return;
+  rec.lookups = (rec.lookups || 0) + 1;
+  rec.lookPending = (rec.lookPending || 0) + 1;
+  rec.lookedUpAt = Date.now();
+  touch(rec);
+  langStats[word] = rec;
+  saveStats(stats);
+  markDirty(syncId("word", word));
 }
 
 // Sentence Builder's questions are whole generated sentences, not vocab words
@@ -492,7 +745,8 @@ const HARD_FROM = 40;
 //   forgotten after knowing it up to 15
 //   slower than your usual     up to 15
 //   likely to have faded       up to 20 (each spaced correct answer doubles how long it keeps)
-// plus 15 if you just missed a look-alike, and flagged words always count as hard.
+// plus 15 if you just missed a look-alike. Flagged words, and ones you looked up
+// and haven't answered correctly since, always count as hard.
 // When a word was added plays no part.
 function hardness(rec) {
   if (!rec) return UNSEEN_HARDNESS;
@@ -511,6 +765,7 @@ function hardness(rec) {
       (1 - 2 ** (-days / keepsDays)) * 20;
   }
   if (isBoosted(rec)) score += 15;
+  if (rec.lookPending) score = Math.max(score, HARD_FROM) + Math.min(rec.lookPending, 3) * 5;
   if (rec.flagged) score = Math.max(score, 60) + 15;
   return Math.min(100, score);
 }
@@ -518,7 +773,7 @@ function hardness(rec) {
 // A word you've shown you struggle with. Words never quizzed aren't "hard",
 // just unknown.
 function isHard(rec) {
-  return Boolean(rec) && (Boolean(rec.flagged) || (rec.seen > 0 && hardness(rec) >= HARD_FROM));
+  return Boolean(rec) && (Boolean(rec.flagged || rec.lookPending) || (rec.seen > 0 && hardness(rec) >= HARD_FROM));
 }
 
 function uniqueWords(entries) {
@@ -567,6 +822,7 @@ function pickFocusWords(count) {
 }
 
 function hardReason(rec) {
+  if (rec.lookPending && !rec.flagged && recentErrorRate(rec) < 0.3) return "looked up";
   if (rec.seen && rec.wrong) return `missed ${rec.wrong}/${rec.seen}`;
   if (rec.flagged) return "flagged";
   return rec.slow >= 0.4 ? "slow" : "fading";
@@ -585,7 +841,7 @@ function renderHardWords() {
         .slice(0, HARD_LIST_MAX)
         .map((e) => `<button type="button" class="node-chip" data-node="${escapeAttr(entryNodeId(e))}">${escapeHtml(e.char)} <small>${hardReason(stats[e.char])}</small></button>`)
         .join("")
-    : '<span class="subtle-inline">None yet. Words you miss, answer slowly or start to forget will show up here and come first in every mode.</span>';
+    : '<span class="subtle-inline">None yet. Words you miss, look up, answer slowly or start to forget will show up here and come first in every mode.</span>';
 }
 
 // groups of entries that share the same pinyin once tones are stripped
@@ -634,8 +890,12 @@ function renderLanguageList() {
   });
 }
 
+// How long opening a language may wait for the progress of other devices.
+const SYNC_WAIT_MS = 6000;
+
 async function selectLanguage(lang) {
   state.currentLanguage = lang;
+  const synced = Promise.race([syncProgress(), new Promise((r) => setTimeout(r, SYNC_WAIT_MS))]);
   try {
     const res = await fetch(`/api/words?languageId=${encodeURIComponent(lang.id)}`);
     const data = await res.json();
@@ -647,6 +907,7 @@ async function selectLanguage(lang) {
     state.shiftedRows = 0;
     alert(`Couldn't load words for ${lang.name}: ${err.message}`);
   }
+  await synced;
   entriesChanged();
   resetBulkAdd();
   showScreen("mode");
@@ -665,6 +926,7 @@ function refreshModeScreen() {
 }
 
 function bindStaticEvents() {
+  bindSyncEvents();
   el("theme-toggle").addEventListener("click", toggleLanguageTheme);
   el("back-to-language").addEventListener("click", () => showScreen("language"));
   el("back-to-modes").addEventListener("click", () => showScreen("mode"));
@@ -833,7 +1095,16 @@ function bindStaticEvents() {
   el("back-to-modes-from-wordbase").addEventListener("click", () => {
     showScreen("mode");
   });
-  el("wordbase-search").addEventListener("input", renderWordbase);
+  el("wordbase-search").addEventListener("input", () => {
+    renderWordbase();
+    clearTimeout(lookupTimer);
+    lookupTimer = setTimeout(noteWordbaseLookup, LOOKUP_SETTLE_MS);
+  });
+  el("wordbase-search").addEventListener("change", noteWordbaseLookup); // Enter, or leaving the box
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-add]");
+    if (btn) quickAdd(btn.dataset.add, btn.dataset.sentence || "", btn);
+  });
   el("back-to-modes-from-add").addEventListener("click", () => {
     showScreen("mode");
   });
@@ -847,6 +1118,7 @@ function bindStaticEvents() {
   el("generate-story-btn").addEventListener("click", generateReviewStory);
   el("story-format").addEventListener("change", updateStoryLengthLabel);
   el("speak-story-btn").addEventListener("click", toggleSpeakStory);
+  el("story-quiz-btn").addEventListener("click", openStoryQuiz);
   el("pinyin-practice-btn").addEventListener("click", togglePinyinPractice);
   el("pinyin-check-btn").addEventListener("click", checkPinyinPractice);
   el("pinyin-clear-btn").addEventListener("click", clearPinyinPractice);
@@ -864,11 +1136,8 @@ function bindStaticEvents() {
   el("back-from-compose-btn").addEventListener("click", () => showScreen("mode"));
   el("grammar-scan-btn").addEventListener("click", scanOldWordsForGrammar);
 
-  bindPinyinLookup(el("story-text"), ".story-char");
-  bindPinyinLookup(el("compose-feedback"), ".story-char");
-  bindPinyinLookup(el("dragdrop-area"), ".dnd-chip");
-  bindPinyinLookup(el("quiz-subprompt"), ".story-char");
-  bindGlobalPinyinPopupDismiss();
+  WORD_LOOKUP_AREAS.forEach((id) => bindWordLookup(el(id)));
+  bindWordPopupDismiss();
 }
 
 function escapeAttr(str) {
@@ -1338,6 +1607,48 @@ function wordbaseStatus(entry) {
   return isHard(rec) ? `hard for you (${hardReason(rec)})` : `remembered (${rec.seen - rec.wrong}/${rec.seen} right)`;
 }
 
+// A search counts as a lookup once you stop typing. Only a single word: pasted
+// sentences say nothing about any one word, and pinyin can mean several (there,
+// opening a result counts).
+const LOOKUP_SETTLE_MS = 1500;
+const LOOKUP_MAX_CHARS = 6;
+let lookupTimer = null;
+
+function noteWordbaseLookup() {
+  clearTimeout(lookupTimer);
+  const word = el("wordbase-search").value.trim();
+  if (/^\p{Script=Han}+$/u.test(word) && charLength(word) <= LOOKUP_MAX_CHARS) recordLookup(word);
+}
+
+const inWordBase = (word) => state.entries.some((e) => e.char === word);
+
+const RECENT_LOOKUPS_MAX = 30;
+
+function addButtonHTML(word, sentence = "") {
+  return `<button type="button" class="quick-add" data-add="${escapeAttr(word)}" data-sentence="${escapeAttr(sentence)}">+ Add ${escapeHtml(word)}</button>`;
+}
+
+// Shown while the search box is empty.
+function renderRecentLookups(list) {
+  const stats = loadStats()[state.currentLanguage.id] || {};
+  const recent = Object.keys(stats)
+    .filter((word) => stats[word].lookedUpAt)
+    .sort((a, b) => stats[b].lookedUpAt - stats[a].lookedUpAt)
+    .slice(0, RECENT_LOOKUPS_MAX);
+  if (!recent.length) return;
+  list.innerHTML =
+    '<h3 class="graph-heading">Words you looked up</h3>' +
+    recent
+      .map((word) => {
+        const entry = state.entries.find((e) => e.char === word);
+        const times = `${stats[word].lookups}×`;
+        return entry
+          ? `<button type="button" class="added-row wordbase-row" data-node="${escapeAttr(entryNodeId(entry))}"><span>${escapeHtml(word)}</span><span class="added-pinyin">${escapeHtml([entry.pinyin, times, wordbaseStatus(entry)].join(" · "))}</span></button>`
+          : `<div class="added-row wordbase-row"><span>${escapeHtml(word)}</span><span class="added-pinyin">${times} · not in your word base ${addButtonHTML(word)}</span></div>`;
+      })
+      .join("");
+}
+
 function renderWordbase() {
   const raw = el("wordbase-search").value.trim();
   const summary = el("wordbase-summary");
@@ -1346,6 +1657,7 @@ function renderWordbase() {
   summary.innerHTML = "";
   if (!raw) {
     summary.textContent = `${state.entries.length} entries in your word base.`;
+    renderRecentLookups(list);
     return;
   }
 
@@ -1395,6 +1707,10 @@ function renderWordbase() {
     summary.textContent = matches.length ? `${matches.length} match(es).` : "No match.";
   }
 
+  if (/^\p{Script=Han}+$/u.test(raw) && charLength(raw) <= LOOKUP_MAX_CHARS && !inWordBase(raw)) {
+    summary.insertAdjacentHTML("beforeend", addButtonHTML(raw));
+  }
+
   if (!matches.length) {
     list.innerHTML = `<div class="subtle">Nothing in your word base matches "${escapeHtml(raw)}".</div>`;
     return;
@@ -1404,6 +1720,7 @@ function renderWordbase() {
     row.type = "button";
     row.className = "added-row wordbase-row";
     row.dataset.node = entryNodeId(e);
+    row.addEventListener("click", () => recordLookup(e.char));
     const detail = [e.pinyin, e.hanViet, e.sentence, e.sessionLabel ? `added ${e.sessionLabel}` : "", wordbaseStatus(e)]
       .filter(Boolean)
       .join(" · ");
@@ -1479,6 +1796,7 @@ function startReviewStory() {
   el("speak-story-btn").disabled = true;
   el("pinyin-practice-btn").disabled = true;
   resetPinyinPractice();
+  resetStoryQuiz();
   const prefs = loadStoryPrefs();
   STORY_PREF_FIELDS.forEach((id) => prefs[id] && (el(id).value = prefs[id]));
   updateStoryLengthLabel();
@@ -1521,6 +1839,7 @@ async function generateReviewStory() {
 
   textEl.textContent = format === "conversation" ? "Generating your conversation..." : "Generating your story...";
   el("speak-story-btn").disabled = true;
+  resetStoryQuiz();
   btn.disabled = true;
 
   try {
@@ -1528,6 +1847,7 @@ async function generateReviewStory() {
       words, hskLevel, length, format, wordSource, wish: el("story-wish").value.trim(), avoid: history,
     });
     renderReviewStory(data.story);
+    prepareStoryQuiz({ story: data.story, title: data.title || "", hskLevel, format });
     if (data.title) {
       el("story-title").innerHTML = `<b>${escapeHtml(data.title)}</b><span>${escapeHtml(data.genre || "")}</span>`;
       el("story-title").classList.remove("hidden");
@@ -1559,10 +1879,6 @@ async function generateReviewStory() {
 // and speak-along highlighting on any character, learned or not.
 function renderReviewStory(story) {
   currentStoryText = story;
-  const learned = new Set(state.entries.map((e) => e.char).filter((c) => c && c.length === 1));
-  // Also collect multi-character learned words to mark their characters.
-  const learnedMulti = state.entries.map((e) => e.char).filter((c) => c && c.length > 1);
-
   const container = el("story-text");
   container.innerHTML = "";
 
@@ -1572,8 +1888,26 @@ function renderReviewStory(story) {
     span.className = "story-char";
     span.dataset.index = String(i);
     span.textContent = ch;
-    if (learned.has(ch)) span.classList.add("target");
     container.appendChild(span);
+  });
+  markLearnedInStory();
+
+  el("speak-story-btn").disabled = !story;
+  el("pinyin-practice-btn").disabled = !story;
+  // A freshly generated story resets any open practice panel.
+  resetPinyinPractice();
+}
+
+// Highlights learned words in the story on screen. Runs again after a word is
+// added from it.
+function markLearnedInStory() {
+  const container = el("story-text");
+  const story = currentStoryText;
+  if (!story) return;
+  const learned = new Set(state.entries.map((e) => e.char).filter((c) => c && c.length === 1));
+  const learnedMulti = state.entries.map((e) => e.char).filter((c) => c && c.length > 1);
+  container.querySelectorAll(".story-char").forEach((span) => {
+    if (learned.has(span.textContent)) span.classList.add("target");
   });
 
   // Mark characters that are part of a learned multi-character word.
@@ -1588,11 +1922,106 @@ function renderReviewStory(story) {
       from = idx + word.length;
     }
   });
+}
 
-  el("speak-story-btn").disabled = !story;
-  el("pinyin-practice-btn").disabled = !story;
-  // A freshly generated story resets any open practice panel.
-  resetPinyinPractice();
+// ---------- story quiz (reading comprehension) ----------
+
+// Questions are requested as soon as a story appears, so they're usually ready
+// by the time it's been read. { request, status: "loading" | "ready" | "error",
+// questions, error, answered, right }
+let storyQuiz = null;
+
+function resetStoryQuiz() {
+  storyQuiz = null;
+  el("story-quiz").classList.add("hidden");
+  el("story-quiz-list").innerHTML = "";
+  el("story-quiz-score").textContent = "";
+  updateStoryQuizButton();
+}
+
+function updateStoryQuizButton() {
+  const btn = el("story-quiz-btn");
+  const status = storyQuiz && storyQuiz.status;
+  btn.disabled = !storyQuiz || status === "loading";
+  btn.textContent =
+    status === "loading" ? "🧠 Writing questions…" : status === "error" ? "🧠 Try the quiz again" : "🧠 Quiz me on it";
+}
+
+async function prepareStoryQuiz(request) {
+  const quiz = (storyQuiz = { request, status: "loading", questions: [], answered: 0, right: 0 });
+  updateStoryQuizButton();
+  try {
+    quiz.questions = (await callBridge("/api/story-quiz", request)).questions;
+    quiz.status = "ready";
+  } catch (err) {
+    quiz.status = "error";
+    quiz.error = err.message;
+  }
+  if (storyQuiz !== quiz) return; // another story was generated meanwhile
+  updateStoryQuizButton();
+  if (quiz.status === "error") el("story-quiz-score").textContent = "";
+}
+
+async function openStoryQuiz() {
+  if (!storyQuiz) return;
+  if (storyQuiz.status === "error") {
+    const { request, error } = storyQuiz;
+    showToast(`The questions failed: ${error}. Trying again…`);
+    await prepareStoryQuiz(request);
+    if (!storyQuiz || storyQuiz.request !== request) return;
+    if (storyQuiz.status !== "ready") return showToast(`Couldn't write the questions: ${storyQuiz.error}`);
+  }
+  stopSpeaking();
+  if (el("story-quiz").classList.contains("hidden")) renderStoryQuiz(storyQuiz);
+  el("story-quiz").classList.remove("hidden");
+  el("story-quiz").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderStoryQuiz(quiz) {
+  const list = el("story-quiz-list");
+  list.innerHTML = "";
+  quiz.questions.forEach((q, i) => {
+    const card = document.createElement("div");
+    card.className = "sq-card";
+    card.innerHTML =
+      `<div class="sq-question">${i + 1}. ${escapeHtml(q.question)}</div>` +
+      `<div class="sq-options">${q.options.map((o) => `<button type="button" class="option-btn">${escapeHtml(o)}</button>`).join("")}</div>` +
+      '<div class="sq-why hidden"></div>';
+    card.querySelectorAll(".option-btn").forEach((btn, k) => {
+      btn.addEventListener("click", () => answerStoryQuestion(quiz, q, card, btn, q.options[k]));
+    });
+    list.appendChild(card);
+  });
+  updateStoryQuizScore(quiz);
+}
+
+function answerStoryQuestion(quiz, q, card, chosenBtn, chosen) {
+  const right = chosen === q.correct;
+  card.querySelectorAll(".option-btn").forEach((btn, k) => {
+    btn.disabled = true;
+    if (q.options[k] === q.correct) btn.classList.add("correct");
+    else if (btn === chosenBtn) btn.classList.add("incorrect");
+  });
+  const why = card.querySelector(".sq-why");
+  why.innerHTML =
+    `<div>${right ? "✅" : "❌"} ${escapeHtml(q.explanation)}</div>` +
+    (q.evidence ? `<div class="sq-evidence" lang="zh-CN">${escapeHtml(q.evidence)}</div>` : "");
+  why.classList.remove("hidden");
+
+  quiz.answered++;
+  if (right) quiz.right++;
+  // A question about one of your words also counts for that word.
+  if (q.word && inWordBase(q.word)) recordResult(state.currentLanguage.id, q.word, right);
+  else logActivity();
+  updateStoryQuizScore(quiz);
+}
+
+function updateStoryQuizScore(quiz) {
+  const total = quiz.questions.length;
+  el("story-quiz-score").textContent =
+    quiz.answered < total
+      ? `${quiz.answered} of ${total} answered`
+      : `${quiz.right} / ${total} correct` + (quiz.right === total ? " 🎉 You understood the whole story." : ". Reread the quoted sentences for the ones you missed.");
 }
 
 // ---------- story pinyin practice ----------
@@ -1939,8 +2368,10 @@ function recordPatternResult(pattern, ok) {
   rec.seen += 1;
   if (!ok) rec.wrong += 1;
   rec.lastSeen = Date.now();
+  touch(rec);
   langStats[pattern] = rec;
   localStorage.setItem(GRAMMAR_STATS_KEY, JSON.stringify(stats));
+  markDirty(syncId("grammar", pattern));
 }
 
 function weakPatterns() {
@@ -2301,95 +2732,234 @@ function renderComposeFeedback(fb, original) {
   if (composeTask.reference) {
     parts.push(`<h3>Model translation</h3><div class="compose-text">${charSpansHTML(composeTask.reference)}</div>`);
   }
-  parts.push(`<p class="subtle story-hint-text">Edit your text above and check again, or start a new task. Right-click (or long-press) any character for its pinyin.</p>`);
+  parts.push(`<p class="subtle story-hint-text">Edit your text above and check again, or start a new task. Right-click (or long-press) a word for its pinyin or to add it.</p>`);
 
   el("compose-feedback").innerHTML = parts.join("");
 }
 
-// ---------- right-click pinyin lookup on story text ----------
+// ---------- right-click word lookup ----------
 
-let pinyinPopupTimer = null;
+// Right-clicking (or long-pressing) Chinese text in these places shows the
+// pinyin and whether you've learned the word, with a button to add it if not.
+const WORD_LOOKUP_AREAS = [
+  "story-text", "story-title", "story-quiz", "compose-feedback", "compose-targets", "dragdrop-area",
+  "quiz-subprompt", "flashcard-sentence", "flashcard-grammar", "writing-sentence", "dict-feedback", "results-missed",
+];
+// The element whose text counts as one passage around the clicked character.
+const LOOKUP_BLOCK = ".dnd-chip, .option-btn, .sq-evidence, .sq-question, .compose-text, .story-text, p, li, div";
 
-function hidePinyinPopup() {
+const HAN_RE = /\p{Script=Han}/u;
+const segmenter = window.Intl && Intl.Segmenter ? new Intl.Segmenter("zh", { granularity: "word" }) : null;
+
+let wordPopupTimer = null;
+let wordPopupToken = 0;
+
+function hideWordPopup() {
+  clearTimeout(wordPopupTimer);
+  wordPopupToken++;
   const popup = el("pinyin-popup");
   popup.classList.add("hidden");
   popup.innerHTML = "";
 }
 
-async function showPinyinPopupFor(text, x, y) {
-  const clean = String(text || "").trim();
-  if (!clean) return;
-
-  const popup = el("pinyin-popup");
-  popup.style.left = `${x}px`;
-  popup.style.top = `${y}px`;
-  popup.innerHTML = `<span class="popup-char">${escapeHtml(clean)}</span>…`;
-  popup.classList.remove("hidden");
-
-  if (pinyinPopupTimer) clearTimeout(pinyinPopupTimer);
-
-  try {
-    const res = await fetch("/api/pinyin", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ char: clean }),
-    });
-    const data = await res.json();
-    if (res.ok && data.ok && data.pinyin) {
-      popup.innerHTML = `<span class="popup-char">${escapeHtml(clean)}</span>${escapeHtml(data.pinyin)}`;
-    } else {
-      popup.innerHTML = `<span class="popup-char">${escapeHtml(clean)}</span>?`;
+// The Chinese character drawn at a point: { text, index } with `text` the
+// passage it's in, or null if there's none there.
+function hanCharAt(target, x, y) {
+  const block = target.closest && target.closest(LOOKUP_BLOCK);
+  if (!block) return null;
+  const inDeleted = Boolean(target.closest("del")); // corrected text is read without its deleted parts
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  let text = "";
+  let index = -1;
+  let part = null;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (Boolean(node.parentElement.closest("del")) !== inDeleted) continue;
+    // Neighbouring options or paragraphs aren't one text.
+    const inner = node.parentElement.closest(LOOKUP_BLOCK);
+    if (part && inner !== part) text += "\n";
+    part = inner;
+    for (let i = 0; index < 0 && i < node.length; i++) {
+      if (!HAN_RE.test(node.data[i])) continue;
+      range.setStart(node, i);
+      range.setEnd(node, i + 1);
+      const hit = [...range.getClientRects()].some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+      if (hit) index = text.length + i;
     }
-  } catch {
-    popup.innerHTML = `<span class="popup-char">${escapeHtml(clean)}</span>?`;
+    text += node.data;
   }
-
-  // Auto-dismiss after a few seconds.
-  pinyinPopupTimer = setTimeout(hidePinyinPopup, 3500);
+  return index < 0 ? null : { text, index };
 }
 
-// Right-click (or long-press on touch) any element matching `selector` inside
-// `container` to look up its pinyin — used for both the story text and the
-// sentence-builder word chips. A text selection takes priority over the
-// element under the cursor, so selecting a multi-character span still works.
-function bindPinyinLookup(container, selector) {
+// The words a click on text[index] may mean, most likely first: the longest
+// learned word there, the word a segmenter sees there, the character itself.
+function wordsAt(text, index) {
+  const found = [];
+  state.entries.forEach(({ char }) => {
+    if (char.length < 2) return;
+    const from = Math.max(0, index - char.length + 1);
+    const at = text.indexOf(char, from);
+    if (at !== -1 && at <= index) found.push(char);
+  });
+  found.sort((a, b) => b.length - a.length);
+  const words = found.slice(0, 1);
+  if (segmenter) {
+    const segment = segmenter.segment(text).containing(index);
+    if (segment && /^\p{Script=Han}{2,6}$/u.test(segment.segment)) words.push(segment.segment);
+  }
+  words.push(text[index]);
+  return [...new Set(words)];
+}
+
+// The sentence around text[index], without a speaker label.
+function sentenceAt(text, index) {
+  const start = Math.max(...["。", "！", "？", "!", "?", "\n"].map((mark) => text.lastIndexOf(mark, index - 1))) + 1;
+  const rest = text.slice(index).search(/[。！？!?\n]/);
+  const end = rest === -1 ? text.length : index + rest + 1;
+  return text.slice(start, end).trim().replace(/^[A-Z][：:]\s*/, "").replace(/^[”"』」]+/, "");
+}
+
+const MAX_SAVED_SENTENCE = 80;
+
+async function showWordPopup(words, sentence, x, y) {
+  hideWordPopup();
+  const token = wordPopupToken;
+  // Only learned words: the segmenter's guess at an unknown one can be wrong.
+  const learned = words.find(inWordBase);
+  if (learned) recordLookup(learned);
+
+  const popup = el("pinyin-popup");
+  const entryOf = (word) => state.entries.find((e) => e.char === word);
+  const draw = (pinyins) => {
+    popup.innerHTML = words
+      .map((word, i) => {
+        const entry = entryOf(word);
+        const reading = [entry ? entry.pinyin : pinyins[i], entry && entry.hanViet].filter(Boolean).join(" · ");
+        return (
+          `<div class="popup-row"><span class="popup-char" lang="zh-CN">${escapeHtml(word)}</span><span class="popup-pinyin">${escapeHtml(reading)}</span>` +
+          (entry ? '<span class="popup-known">✓ in your words</span>' : addButtonHTML(word, sentence.includes(word) ? sentence : "")) +
+          "</div>"
+        );
+      })
+      .join("");
+    placeWordPopup(x, y);
+  };
+  popup.classList.remove("hidden");
+  draw(words.map(() => "…"));
+  // Stays open while there's something to add; click elsewhere to close it.
+  if (words.every(entryOf)) wordPopupTimer = setTimeout(hideWordPopup, 3500);
+
+  const missing = words.filter((w) => !entryOf(w));
+  if (!missing.length) return;
+  const pinyins = await callServer("/api/pinyin", { chars: words }).then((d) => d.pinyins, () => words.map(() => "?"));
+  // Only the text: redrawing would undo an Add pressed in the meantime.
+  if (token !== wordPopupToken) return;
+  popup.querySelectorAll(".popup-pinyin").forEach((span, i) => {
+    if (span.textContent === "…") span.textContent = pinyins[i] || "";
+  });
+  placeWordPopup(x, y);
+}
+
+// Above the point, or below it when there's no room, and inside the window.
+function placeWordPopup(x, y) {
+  const popup = el("pinyin-popup");
+  const { width, height } = popup.getBoundingClientRect();
+  popup.style.left = `${Math.max(8, Math.min(x - width / 2, window.innerWidth - width - 8))}px`;
+  popup.style.top = `${y - height - 10 >= 8 ? y - height - 10 : y + 22}px`;
+}
+
+// Returns false if there's no Chinese at that point.
+function lookUpAt(target, x, y) {
+  const at = hanCharAt(target, x, y);
+  if (!at) return false;
+  // A selection under the pointer says exactly which word is meant.
+  const selection = window.getSelection();
+  const selected = String(selection).trim();
+  const onSelection =
+    selected && selection.rangeCount &&
+    [...selection.getRangeAt(0).getClientRects()].some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+  const words = onSelection && /^\p{Script=Han}{1,12}$/u.test(selected) ? [selected] : wordsAt(at.text, at.index);
+  const sentence = sentenceAt(at.text, at.index);
+  const usable = sentence.length <= MAX_SAVED_SENTENCE && !words.includes(sentence) && /[。！？!?]/.test(sentence) && !/\p{Script=Latin}/u.test(sentence);
+  showWordPopup(words, usable ? sentence : "", x, y);
+  return true;
+}
+
+function bindWordLookup(container) {
   container.addEventListener("contextmenu", (e) => {
-    const selection = String(window.getSelection ? window.getSelection().toString() : "").trim();
-    let target = selection;
-    if (!target) {
-      const matched = e.target.closest ? e.target.closest(selector) : null;
-      if (matched) target = matched.textContent;
-    }
-    if (!target) return; // let the normal menu show if there's nothing to look up
-    e.preventDefault();
-    showPinyinPopupFor(target, e.clientX, e.clientY);
+    if (lookUpAt(e.target, e.clientX, e.clientY)) e.preventDefault(); // otherwise the normal menu shows
   });
 
-  // Long-press support for touch devices (no right-click there).
+  // Long-press support for touch devices that don't send contextmenu.
   let touchTimer = null;
   container.addEventListener(
     "touchstart",
     (e) => {
-      const t = e.target.closest ? e.target.closest(selector) : null;
-      if (!t) return;
-      const touch = e.touches[0];
-      touchTimer = setTimeout(() => {
-        showPinyinPopupFor(t.textContent, touch.clientX, touch.clientY);
-      }, 450);
+      const { clientX, clientY } = e.touches[0];
+      touchTimer = setTimeout(() => lookUpAt(e.target, clientX, clientY), 450);
     },
     { passive: true }
   );
-  const cancelTouch = () => {
-    if (touchTimer) clearTimeout(touchTimer);
-  };
-  container.addEventListener("touchend", cancelTouch);
-  container.addEventListener("touchmove", cancelTouch);
+  const cancelTouch = () => clearTimeout(touchTimer);
+  ["touchend", "touchmove", "touchcancel"].forEach((type) => container.addEventListener(type, cancelTouch, { passive: true }));
 }
 
-function bindGlobalPinyinPopupDismiss() {
-  // Dismiss the popup on any click/scroll elsewhere.
-  document.addEventListener("click", hidePinyinPopup);
-  document.addEventListener("scroll", hidePinyinPopup, true);
+function bindWordPopupDismiss() {
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#pinyin-popup")) hideWordPopup();
+  });
+  document.addEventListener("scroll", hideWordPopup, true);
+  document.addEventListener("keydown", (e) => e.key === "Escape" && hideWordPopup());
+}
+
+// ---------- adding one word from where you met it ----------
+
+const quickAdding = new Set();
+
+// Saves the word right away, with its sentence, then fills in Hán Việt, chiết
+// tự, grammar and components in the background.
+async function quickAdd(word, sentence, btn) {
+  if (quickAdding.has(word) || inWordBase(word)) return;
+  quickAdding.add(word);
+  btn.disabled = true;
+  btn.textContent = "Adding…";
+  const languageId = state.currentLanguage.id;
+  try {
+    const { added } = await saveWords([{ char: word, sentence, contexts: sentence ? [{ sentence, source: "" }] : [] }]);
+    btn.textContent = "✓ Added";
+    markLearnedInStory();
+    showToast(`Added ${word}${added[0] ? ` ${added[0].pinyin}` : ""}. Claude is filling in the details…`);
+    annotateQuickAdded(languageId, word, added[0], sentence);
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = `+ Add ${word}`;
+    showToast(`Couldn't add ${word}: ${err.message}`);
+  } finally {
+    quickAdding.delete(word);
+  }
+}
+
+async function annotateQuickAdded(languageId, word, entry, sentence) {
+  if (!entry) return;
+  const { info, error } = await annotateWords([{ char: word, pinyin: entry.pinyin, sentence }]);
+  const found = info.get(word);
+  if (!found) {
+    showToast(`${word} is saved, but without Hán Việt and chiết tự yet: ${error || "no answer from Claude"}`);
+    return;
+  }
+  const { hanViet, chietu, grammar, components } = found;
+  Object.assign(entry, { hanViet: hanViet || null, chietu: chietu || null, grammar, components });
+  if (state.currentLanguage.id === languageId) entriesChanged();
+  try {
+    await callServer("/api/save-word-info", { languageId, char: word, hanViet, chietu, grammar });
+    await callServer("/api/save-components", { languageId, components });
+    // No sentence where it was met: keep the one Claude wrote as its context.
+    if (!sentence && found.sentence && state.currentLanguage.id === languageId) await saveWords([{ char: word, sentence: found.sentence }]);
+    showToast(`${word} is complete: ${[entry.pinyin, hanViet].filter(Boolean).join(" · ")}`);
+  } catch (err) {
+    showToast(`Couldn't save the details of ${word}: ${err.message}`);
+  }
 }
 
 // ---------- add new characters ----------

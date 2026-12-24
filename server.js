@@ -6,6 +6,7 @@ const path = require("path");
 const crypto = require("crypto");
 const sheets = require("./sheets");
 const { toPinyin, pinyinVariants } = require("./pinyin");
+const { mergeProgress, isDeviceId } = require("./progress");
 
 // This server has no AI of its own. Every Claude call (sentences, stories,
 // Hán Việt, chiết tự, grammar, writing tasks and grading) is made by the
@@ -459,13 +460,42 @@ function handleSaveGrammar(req, res) {
   });
 }
 
+// POST /api/progress { languageId, device, first?, records: [{ kind, key, data }] }
+// Merges what a device recorded (answers, flags, lookups, daily reviews) into
+// the progress worksheet and returns every record, so the device also gets
+// what the others did. Sending no records just reads. See progress.js.
+function handleProgress(req, res) {
+  if (!sheets.isConfigured()) return sendJSON(res, 500, { error: SHEETS_NOT_CONFIGURED });
+  withJSONBody(req, res, 4e6, async (data) => {
+    const target = resolveLanguageTarget(String(data.languageId || ""));
+    if (target.error) return sendJSON(res, target.status, { error: target.error });
+    const device = String(data.device || "");
+    if (!isDeviceId(device)) return sendJSON(res, 400, { error: "device is required" });
+    const incoming = (Array.isArray(data.records) ? data.records : []).slice(0, 20000);
+    try {
+      const stored = await sheets.readProgress(target.sheetId, target.tab);
+      const { records, changed } = mergeProgress(stored || [], incoming, { device, first: data.first === true });
+      if (changed.length) {
+        if (!stored) await sheets.createProgressTab(target.sheetId, target.tab);
+        await sheets.writeProgress(target.sheetId, target.tab, changed);
+      }
+      sendJSON(res, 200, {
+        ok: true,
+        records: records.filter((r) => r.kind !== "device").map(({ kind, key, data: d }) => ({ kind, key, data: d })),
+      });
+    } catch (err) {
+      sendJSON(res, 502, { error: err.message || "could not save progress" });
+    }
+  });
+}
+
 // Files that must never be served to the browser: server-side config and any
 // credentials. Word data now lives in Google Sheets, so the old .md files (if
 // still present) and languages.json are no longer client-fetched. The bridge
 // script and the Claude Code installer are local tools, not app assets.
 const BLOCKED_STATIC = new Set([
   "languages.json", "package.json", "package-lock.json", ".env",
-  "server.js", "sheets.js", "migrate-to-sheet.js", "local-bridge.js", "install.cmd", "render.yaml",
+  "server.js", "sheets.js", "progress.js", "migrate-to-sheet.js", "local-bridge.js", "install.cmd", "render.yaml",
 ]);
 
 function serveStatic(req, res) {
@@ -513,6 +543,7 @@ function handleRequest(req, res) {
   if (req.method === "POST" && pathname === "/api/repair-rows") return handleRepairRows(req, res);
   if (req.method === "POST" && pathname === "/api/save-word-info") return handleSaveWordInfo(req, res);
   if (req.method === "POST" && pathname === "/api/save-grammar") return handleSaveGrammar(req, res);
+  if (req.method === "POST" && pathname === "/api/progress") return handleProgress(req, res);
   if (req.method === "GET") return serveStatic(req, res);
   res.writeHead(405);
   res.end("method not allowed");

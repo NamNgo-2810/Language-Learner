@@ -67,7 +67,7 @@ That's it — start the server and your words load from the sheet. Adding a word
 
 Every Claude feature runs through `local-bridge.js`, a small helper you start on the machine you're studying on. It uses the [Claude Code](https://code.claude.com) CLI (`claude -p`) with your own Claude login, so the deployed server needs no Anthropic API key. The browser calls the bridge directly at `http://localhost:8421`; results that should be kept (Hán Việt, chiết tự, grammar) are then saved to your sheet through the server.
 
-Features that use it: preparing a pasted word list, linking characters on the **Character Map**, **✨ Generate** sentence, the Hán Việt / chiết tự / grammar annotation when you add a word (and the **Regenerate** button and the lazy fill-in on flashcards), **Scan old words for grammar**, **Confusables** context sentences, **Sentence Builder**, **Review Story**, and **Write in Chinese** / **Grammar Practice** (tasks and grading).
+Features that use it: preparing a pasted word list, linking characters on the **Character Map**, **✨ Generate** sentence, the Hán Việt / chiết tự / grammar annotation when you add a word (and the **Regenerate** button and the lazy fill-in on flashcards), **Scan old words for grammar**, **Confusables** context sentences, **Sentence Builder**, **Review Story** and its quiz, and **Write in Chinese** / **Grammar Practice** (tasks and grading).
 
 **Run it** (needs Node 18+ and Claude Code installed and logged in — check with `claude -p "hi"`):
 
@@ -127,8 +127,9 @@ Older rows that start at column A (char=A, pinyin=B, sentence=C, session=D) are 
 
 The `session` column holds a date (`YYYY-MM-DD`), the day the word was added. It's only shown in the lookup; it doesn't affect which words you study.
 
-You can add words two ways:
+You can add words three ways:
 - **In the app:** use **+ Add new words** on the mode-select screen. Paste a whole word list (pinyin and meanings next to the words are ignored), the lesson text, or both. Each word's sentence is taken from the lesson text when it appears there; otherwise Claude writes one. With only a lesson text, Claude picks out the vocabulary and you untick what you don't need. You can edit everything before saving. Words you already have aren't duplicated: a new sentence is added to them as another context. After saving, you see which characters you already know the new ones are linked to. **Add a single word instead** keeps the old one-word form. Needs the [local bridge](#ai-features-local-bridge) for the annotations; without it the words are still saved and can be filled in later.
+- **From text you're reading:** right-click (or long-press) a word in a story, its quiz, writing feedback or an example sentence. A popup shows the pinyin and whether you already have the word; nothing is added unless you press **+ Add**. The word is saved with the sentence it was in, and Claude fills in the rest in the background.
 - **Directly in the sheet:** add rows by hand. You can leave `pinyin` blank and fill it later, but the app expects both `char` and `pinyin` to show a word, so it's easiest to add words through the app and let it generate the pinyin.
 
 **Multi-character words** (音乐, 银行, 长大…) can be added as one entry, alongside single characters. The pinyin is read in context (音乐 → yīn yuè, not yīn lè). Multiple-choice options always match the answer's length, so a two-character word only competes with other two-character options and doesn't stand out. When a word contains a character with several readings, one of the wrong options uses the other reading (e.g. `yīn lè` for 音乐), which tests exactly that trap. In **Type the Pinyin**, spaces between syllables are optional (`yin1yue4` works).
@@ -166,11 +167,12 @@ When you miss a word in any mode, up to 3 of its closest look-alikes come up mor
 - **Sentence Practice** – shows one of your example sentences with the target word blanked out; you pick the character that fills the blank. Only includes words that have a sentence attached, so add some via the **+ Add new words** screen to unlock it.
 - **Sentence Builder** – drag shuffled chunks of a generated sentence back into order. Each sentence is built around one of the words you find hardest (cycled so each gets a turn), sometimes plus another word from your list, with a random topic and grammar pattern. Its level follows the one last used in Review Story. Recent sentences are remembered so they aren't repeated.
 - **Review Story** – Claude writes a short story or conversation around up to 6 of the words you find hardest (it must use them all) plus a random handful of others. There's no fixed list of genres or topics: for every story Claude drafts five very different ideas and writes a randomly chosen one, and it's told your last 12 premises so they don't repeat. Or say what you want in **What should it be about?** (any language). Afterwards it shows how many picked words made it in and any hard ones it skipped. Check **Study every word in one go** to send your whole list instead. Requires the [local bridge](#ai-features-local-bridge).
-- **Write in Chinese** – typed writing practice for grammar. Choose **Translate** (Claude writes 2–4 sentences in English or Vietnamese for you to write in Chinese) or **Free writing** (a random topic to write 3–5 sentences about). Every task gives you 2–3 of your words (ones you find hard) and one grammar pattern for the chosen HSK level. After you type your answer, Claude returns your text with corrections highlighted, each mistake with a short explanation of the rule (in English or Vietnamese), whether you used each target word and the pattern correctly, and a more natural native-speaker version. Words you misuse count as misses in your word stats. Grammar patterns you get wrong or leave out are tracked in browser localStorage and picked more often until you get them right. You can edit your text and check again; only the first check of a task counts toward your stats. Requires the [local bridge](#ai-features-local-bridge).
+  Under the story, **🧠 Quiz me on it** gives you 2–5 multiple-choice questions in Chinese at the story's level: details, order of events, what a word means there, why someone did something, the main idea. Claude writes them while you read. Each answer shows the sentence that settles it and an explanation in Vietnamese, and questions about one of your words count toward that word's stats.
+- **Write in Chinese** – typed writing practice for grammar. Choose **Translate** (Claude writes 2–4 sentences in English or Vietnamese for you to write in Chinese) or **Free writing** (a random topic to write 3–5 sentences about). Every task gives you 2–3 of your words (ones you find hard) and one grammar pattern for the chosen HSK level. After you type your answer, Claude returns your text with corrections highlighted, each mistake with a short explanation of the rule (in English or Vietnamese), whether you used each target word and the pattern correctly, and a more natural native-speaker version. Words you misuse count as misses in your word stats. Grammar patterns you get wrong or leave out are tracked in your sheet and picked more often until you get them right. You can edit your text and check again; only the first check of a task counts toward your stats. Requires the [local bridge](#ai-features-local-bridge).
 
 ## Daily goal and streak
 
-Every answered question counts as one review, in any mode. The mode screen shows today's progress toward your daily goal (default 20, change it in the **Daily goal** box). The header shows `🔥 streak · reviews/goal`. Reaching the goal keeps your streak going, and you get a 🎉 message when you hit it. Your streak only breaks when a whole day ends without reaching the goal. Like word stats, this is stored in this browser's localStorage, so each device keeps its own count.
+Every answered question counts as one review, in any mode. The mode screen shows today's progress toward your daily goal (default 20, change it in the **Daily goal** box). The header shows `🔥 streak · reviews/goal`. Reaching the goal keeps your streak going, and you get a 🎉 message when you hit it. Your streak only breaks when a whole day ends without reaching the goal. Like word stats, this is saved in your sheet, and reviews on all your devices count together.
 
 ## HSK levels
 
@@ -194,7 +196,17 @@ Every mode starts with the words that are **hardest for you**. When a word was a
 - how likely it is to have faded since you last saw it (each correct answer on a later day doubles how long it's expected to last)
 - whether you just missed a look-alike, and whether you flagged it 🚩
 
-A session has 20 words: up to 15 hard ones, then words you've never been quizzed on, then known words most likely to have faded. The mode screen lists your hardest words and why each is there. A word leaves the list once you get it right a couple of times. Stats live in browser localStorage, so each device keeps its own.
+A session has 20 words: up to 15 hard ones, then words you've never been quizzed on, then known words most likely to have faded. The mode screen lists your hardest words and why each is there. A word leaves the list once you get it right a couple of times. Looking up a word you've learned also puts it on the list, until you next answer it correctly.
+
+### Where your progress is saved
+
+Your answers, 🚩 flags, lookups, grammar results, daily reviews and daily goal are saved in your Google Sheet, in a tab named after your word tab plus "progress" (`mandarin progress`). The app creates it the first time, so the service account needs Editor access, as it already does for adding words. Every device you use the app on reads and writes the same history. The columns up to "last practiced" are there for you to read; the app itself uses the last one, so don't edit that one. To start over, clear the browser's site data on every device and delete the tab.
+
+- Changes are sent a few seconds after you make them and when you leave the page. Other devices pick them up when you open the language there, or come back to the tab after a minute or more.
+- Without a connection you can keep studying. Changes wait on that device and the mode screen says so.
+- The first time each device connects, the history it kept before this version is added to the sheet.
+- If two devices change the same word before either has synced, the later change is kept. Daily review counts from different devices add up.
+- Display settings, your usual answer speed and the list of recent stories stay on each device.
 
 In **Flashcards**, a card you mark as not known comes back once more about 4 cards later in the same run.
 

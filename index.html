@@ -42,7 +42,7 @@
       <button type="button" class="secondary-btn" id="go-to-wordbase">🔍 Look up a word</button>
     </div>
 
-    <!-- Daily goal + streak (stored in this browser's localStorage) -->
+    <!-- Daily goal + streak (kept in the sheet, like the word stats) -->
     <div class="today-card" id="today-card">
       <div class="today-top">
         <span class="today-streak" id="today-streak"></span>
@@ -53,6 +53,10 @@
       </div>
       <div class="progress-track today-track"><div class="progress-fill" id="today-fill"></div></div>
       <div class="today-label" id="today-label"></div>
+      <div class="sync-status" role="status">
+        <span id="sync-status"></span>
+        <button type="button" class="link-btn hidden" id="sync-retry">Try again</button>
+      </div>
     </div>
 
     <div id="shifted-banner" class="notice hidden">
@@ -407,12 +411,20 @@
     <div class="quiz-card">
       <div id="story-title" class="story-title hidden"></div>
       <div id="story-text" class="story-text"></div>
-      <p class="subtle story-hint-text">Tip: right-click (or long-press) any character to see its pinyin.</p>
+      <p class="subtle story-hint-text">Tip: right-click (or long-press) a word to see its pinyin or add it to your word base.</p>
     </div>
-    <div class="button-row">
+    <div class="button-row story-actions">
+      <button class="primary-btn" id="story-quiz-btn" disabled>🧠 Quiz me on it</button>
       <button class="secondary-btn" id="speak-story-btn" disabled>🔊 Speak</button>
       <button class="secondary-btn" id="pinyin-practice-btn" disabled>⌨️ Practice pinyin</button>
       <button class="secondary-btn" id="back-from-story-btn">← back</button>
+    </div>
+
+    <!-- Reading comprehension on the story above -->
+    <div id="story-quiz" class="story-quiz hidden">
+      <h3>Did you get it?</h3>
+      <div id="story-quiz-list"></div>
+      <div id="story-quiz-score" class="story-quiz-score" role="status"></div>
     </div>
 
     <!-- Pinyin practice: type each line's pinyin, then diff against the answer -->

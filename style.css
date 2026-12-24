@@ -416,7 +416,7 @@ h2 { font-size: 1.15rem; margin: 0 0 4px; }
 .pinyin-popup {
   position: fixed;
   z-index: 50;
-  transform: translate(-50%, -100%);
+  max-width: calc(100vw - 16px);
   padding: 6px 12px;
   border-radius: 10px;
   background: var(--accent);
@@ -425,13 +425,46 @@ h2 { font-size: 1.15rem; margin: 0 0 4px; }
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
 }
-.pinyin-popup .popup-char {
-  opacity: 0.8;
-  font-weight: 400;
-  margin-right: 6px;
+.popup-row { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.popup-char { font-weight: 400; }
+.popup-pinyin { flex: 1; }
+.popup-known { font-size: 0.8rem; font-weight: 400; }
+.quick-add {
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: #fff;
+  color: #1b1f33;
+  cursor: pointer;
 }
+.quick-add:hover:not(:disabled) { filter: brightness(0.92); }
+.quick-add:disabled { cursor: default; opacity: 0.75; }
+
+/* reading questions on a story */
+.story-actions { flex-wrap: wrap; }
+.story-quiz { margin-top: 20px; text-align: left; }
+.sq-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.sq-question { font-size: 1.15rem; line-height: 1.6; margin-bottom: 10px; }
+.sq-options { display: grid; gap: 8px; }
+.sq-options .option-btn { padding: 10px 14px; font-size: 1.05rem; line-height: 1.5; text-align: left; }
+.sq-why { margin-top: 12px; line-height: 1.6; }
+.sq-evidence { margin-top: 6px; color: var(--subtle); }
+.story-quiz-score { font-weight: 600; }
+
+/* where progress is saved */
+.sync-status { margin-top: 4px; font-size: 0.8rem; color: var(--subtle); }
+.sync-status .incorrect { color: var(--bad); }
+.sync-status .link-btn { margin: 0 0 0 6px; padding: 0; font-size: inherit; text-decoration: underline; }
 
 /* pinyin-context confusables prompt */
 .prompt.pinyin-context {
@@ -1185,6 +1218,7 @@ body.theme-xiyouji::after {
 .wordbase-chip { font-family: inherit; background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; font-size: 1.2rem; color: var(--text); }
 .wordbase-chip small { font-size: 0.75rem; color: var(--subtle); }
 button.wordbase-chip, button.wordbase-row { cursor: pointer; }
+.wordbase-row .quick-add { margin-left: 8px; }
 button.wordbase-chip:hover, button.wordbase-row:hover { border-color: var(--accent); }
 button.wordbase-row { font-family: inherit; color: var(--text); width: 100%; }
 .wordbase-row > span:first-child { white-space: nowrap; }

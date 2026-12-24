@@ -445,6 +445,93 @@ async function updateGrammarBatch(spreadsheetId, tab, updates) {
   });
 }
 
+// ---------- study progress ----------
+
+// Progress lives in its own worksheet next to the words, "<tab> progress",
+// created on first use. Column H is what the app reads; C-G repeat the
+// interesting parts of it so the sheet makes sense to a person.
+const PROGRESS_HEADER = ["type", "word", "flagged", "seen", "missed", "looked up", "last practiced", "data (used by the app)"];
+
+const progressTab = (tab) => `${tab} progress`;
+
+const isMissingTab = (err) => /unable to parse range|no tab named/i.test((err && err.message) || "");
+
+function progressRow({ kind, key, data }) {
+  const count = (n) => (n ? String(n) : "");
+  const day = (ms) => (ms ? new Date(ms).toISOString().slice(0, 10) : "");
+  const seen = kind === "day" ? Object.values(data.parts).reduce((a, b) => a + b, 0) : data.seen;
+  return [
+    kind, key, data.flagged ? "yes" : "", count(seen), count(data.wrong), count(data.lookups), day(data.lastSeen),
+    JSON.stringify(data),
+  ];
+}
+
+// -> [{ kind, key, data, rowNumber }], or null if the worksheet doesn't exist.
+async function readProgress(spreadsheetId, tab) {
+  let rows;
+  try {
+    rows = await readRows(spreadsheetId, progressTab(tab));
+  } catch (err) {
+    if (isMissingTab(err)) return null;
+    throw err;
+  }
+  const records = [];
+  rows.forEach((row, i) => {
+    try {
+      const data = JSON.parse(row[7]);
+      records.push({ kind: String(row[0]), key: String(row[1]), data, rowNumber: i + 1 });
+    } catch {
+      // the header, or a row someone edited by hand
+    }
+  });
+  return records;
+}
+
+async function createProgressTab(spreadsheetId, tab) {
+  const sheets = await getSheetsClient();
+  try {
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [
+          {
+            addSheet: {
+              properties: {
+                title: progressTab(tab),
+                gridProperties: { rowCount: 1000, columnCount: LAST_COLUMN, frozenRowCount: 1 },
+              },
+            },
+          },
+        ],
+      },
+    });
+  } catch (err) {
+    if (/already exists/i.test(err.message || "")) return; // another device was faster
+    throw err;
+  }
+  await appendRows(spreadsheetId, progressTab(tab), [PROGRESS_HEADER]);
+}
+
+// Writes records (see progress.js): in place if they have a rowNumber,
+// otherwise as new rows.
+async function writeProgress(spreadsheetId, tab, records) {
+  const existing = records.filter((r) => r.rowNumber);
+  if (existing.length) {
+    const sheets = await getSheetsClient();
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: "RAW",
+        data: existing.map((r) => ({
+          range: `${quoteTab(progressTab(tab))}!A${r.rowNumber}`,
+          values: [progressRow(r)],
+        })),
+      },
+    });
+  }
+  await appendRows(spreadsheetId, progressTab(tab), records.filter((r) => !r.rowNumber).map(progressRow));
+}
+
 // Appends many word rows in a single request. `rows` is an array of
 // { char, pinyin, sentence, session }. Used by the migration script.
 async function appendEntries(spreadsheetId, tab, rows) {
@@ -476,4 +563,7 @@ module.exports = {
   updateGrammarBatch,
   updateWordInfo,
   countDataRows,
+  readProgress,
+  createProgressTab,
+  writeProgress,
 };
