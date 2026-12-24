@@ -67,7 +67,7 @@ That's it — start the server and your words load from the sheet. Adding a word
 
 Every Claude feature runs through `local-bridge.js`, a small helper you start on the machine you're studying on. It uses the [Claude Code](https://code.claude.com) CLI (`claude -p`) with your own Claude login, so the deployed server needs no Anthropic API key. The browser calls the bridge directly at `http://localhost:8421`; results that should be kept (Hán Việt, chiết tự, grammar) are then saved to your sheet through the server.
 
-Features that use it: **✨ Generate** sentence, the Hán Việt / chiết tự / grammar annotation when you add a word (and the **Regenerate** button and the lazy fill-in on flashcards), **Scan old words for grammar**, **Confusables** context sentences, **Sentence Builder**, **Review Story**, and **Write in Chinese** / **Grammar Practice** (tasks and grading).
+Features that use it: preparing a pasted word list, linking characters on the **Character Map**, **✨ Generate** sentence, the Hán Việt / chiết tự / grammar annotation when you add a word (and the **Regenerate** button and the lazy fill-in on flashcards), **Scan old words for grammar**, **Confusables** context sentences, **Sentence Builder**, **Review Story**, and **Write in Chinese** / **Grammar Practice** (tasks and grading).
 
 **Run it** (needs Node 18+ and Claude Code installed and logged in — check with `claude -p "hi"`):
 
@@ -114,17 +114,21 @@ Set `GOOGLE_SERVICE_ACCOUNT_JSON` (the full key file contents, one line) and `GO
 
 Each language is a worksheet (tab) in your Google Sheet, one word per row. Words added in the app start at **column D** (columns A–C stay empty):
 
-| D: char | E: pinyin | F: sentence | G: session | H: chiết tự | I: Hán Việt | J: grammar |
-|---|---|---|---|---|---|---|
-| 你 | nǐ | | 2026-09-06 | | | |
-| 事 | shì | 这是一件小事。 | 2026-09-06 | | | |
+| D: char | E: pinyin | F: sentence | G: session | H: chiết tự | I: Hán Việt | J: grammar | K: components | L: contexts |
+|---|---|---|---|---|---|---|---|---|
+| 你 | nǐ | | 2026-09-06 | | | | | |
+| 事 | shì | 这是一件小事。 | 2026-09-06 | | | | | |
+
+Columns J–L hold JSON written by the app. **K** is each character's components (`{"清":[{"part":"氵","role":"meaning","meaning":"nước"}, …]}`), which the [Character Map](#character-map) is built from. **L** is the list of sentences you met the word in, with the lesson name.
+
+Earlier versions could write new rows several columns too far right, where the app can't see them. If your sheet has such rows, the mode screen shows how many and a **Move them back** button.
 
 Older rows that start at column A (char=A, pinyin=B, sentence=C, session=D) are still read, so you don't need to move them. `npm run migrate` also still writes that older A–D layout.
 
 The `session` column holds a date (`YYYY-MM-DD`) — all rows sharing a date are one class session, which is how the app knows which words are newest.
 
 You can add words two ways:
-- **In the app:** use **+ Add new characters** on the mode-select screen. Type the character; the **pinyin fills in automatically** and you can optionally add an example sentence. On save it's written as a new row with today's date in `session`.
+- **In the app:** use **+ Add new words** on the mode-select screen. Paste a whole word list (pinyin and meanings next to the words are ignored), the lesson text, or both. Each word's sentence is taken from the lesson text when it appears there; otherwise Claude writes one. With only a lesson text, Claude picks out the vocabulary and you untick what you don't need. You can edit everything before saving. Words you already have aren't duplicated: a new sentence is added to them as another context. After saving, you see which characters you already know the new ones are linked to. **Add a single word instead** keeps the old one-word form. Needs the [local bridge](#ai-features-local-bridge) for the annotations; without it the words are still saved and can be filled in later.
 - **Directly in the sheet:** add rows by hand. You can leave `pinyin` blank and fill it later, but the app expects both `char` and `pinyin` to show a word, so it's easiest to add words through the app and let it generate the pinyin.
 
 **Multi-character words** (音乐, 银行, 长大…) can be added as one entry, alongside single characters. The pinyin is read in context (音乐 → yīn yuè, not yīn lè). Multiple-choice options always match the answer's length, so a two-character word only competes with other two-character options and doesn't stand out. When a word contains a character with several readings, one of the wrong options uses the other reading (e.g. `yīn lè` for 音乐), which tests exactly that trap. In **Type the Pinyin**, spaces between syllables are optional (`yin1yue4` works).
@@ -138,7 +142,18 @@ You can add words two ways:
    ```
    (`sheetId` is optional if you set a `GOOGLE_SHEET_ID` env var; multiple languages can share one spreadsheet using different `tab` names.)
 
+## Character Map
+
+Links every character you've added to its components, so characters that share one (清 请 情 晴 through 青) sit together, along with the words and lessons they appear in. Positional forms count as the same component (氵 = 水, 忄 = 心). Click a character on the map or any chip to move to it; drag to pan, scroll or pinch to zoom.
+
+Characters saved before the map existed have no components yet. **Link them with Claude** on the map screen fills them in once (40 at a time, saved as it goes, needs the [local bridge](#ai-features-local-bridge)). **Look up a word** also understands components: searching 青 or 氵 lists the characters built from it.
+
+When you miss a word in any mode, up to 3 of its closest look-alikes come up more often for 3 days, or until you answer them correctly.
+
 ## Quiz modes
+
+- **In Context** – one of the sentences you met the word in, with the word blanked out. Wrong options are look-alikes first, then words of the same length.
+- **Character Families** – mostly: pick the right character among ones sharing a component (清 / 请 / 情). Also: which character contains a component, and which component a character contains. The answer shows the breakdown. Start it from the map with **Practice this family** to drill one family.
 
 - **Flashcards** – see the character, reveal the reading, self-rate.
 - **Character → Pinyin** / **Pinyin → Character** – multiple choice.
@@ -148,7 +163,7 @@ You can add words two ways:
 - **Stroke Order** – see the pinyin plus context: your example sentence with the word blanked out (or, for words without one, a sentence generated by the [local bridge](#ai-features-local-bridge)), and the Hán Việt reading from your sheet (column I) if that toggle is on. Right-click or long-press any character in the sentence to see its pinyin. Then write the character on screen with mouse, finger or pen. Each stroke is checked using [Hanzi Writer](https://hanziwriter.org/), and after 3 misses on a stroke it highlights where the stroke goes. **💡 Show outline** shows a faint outline and **▶ Show me** plays the stroke order; either one counts the word as a miss. A word counts as known with up to 2 wrong strokes per character. Multi-character words are written one character at a time. Needs internet: the library and stroke data load from cdn.jsdelivr.net. If a character has no stroke data, you write it on paper and rate yourself instead.
 - **Writing Practice** – see the pinyin only, write the character in your notebook, use **Hint** for a blurred peek at the character before **Show answer** reveals it fully, then self-rate. An optional **Show sentence hint** button gives a fill-in-the-blank sentence as an extra clue.
 - **Confusables** – only for characters that share a pinyin with at least one other character in your list (e.g. 是/事/世, all `shì`). Shows the pinyin (plus sentence, if one exists) and asks you to pick the right character from among its actual look-alikes, instead of random distractors.
-- **Sentence Practice** – shows one of your example sentences with the target word blanked out; you pick the character that fills the blank. Only includes words that have a sentence attached, so add some via the **+ Add new characters** screen to unlock it.
+- **Sentence Practice** – shows one of your example sentences with the target word blanked out; you pick the character that fills the blank. Only includes words that have a sentence attached, so add some via the **+ Add new words** screen to unlock it.
 - **Sentence Builder** – drag shuffled chunks of a generated sentence back into order. Each sentence is built around one of your newest words (cycled so each gets a turn), sometimes plus another word from your list, with a random topic and grammar pattern for its HSK level. Recent sentences are remembered so they aren't repeated.
 - **Review Story** – asks Claude to write a short story or conversation from a fresh random mix of your words: up to 5 of your newest words (which it must use) plus a random handful of others, weighted toward the weak ones. The scenario (setting, character, what happens, tone) is drawn at random for every story, so premises don't repeat. Afterwards it shows how many picked words made it in and any new words it skipped. Check **Study everything** to send your whole list instead. Requires the [local bridge](#ai-features-local-bridge).
 - **Write in Chinese** – typed writing practice for grammar. Choose **Translate** (Claude writes 2–4 sentences in English or Vietnamese for you to write in Chinese) or **Free writing** (a random topic to write 3–5 sentences about). Every task gives you 2–3 of your words (mostly new ones) and one grammar pattern for the chosen HSK level. After you type your answer, Claude returns your text with corrections highlighted, each mistake with a short explanation of the rule (in English or Vietnamese), whether you used each target word and the pattern correctly, and a more natural native-speaker version. Words you misuse count as misses in your word stats. Grammar patterns you get wrong or leave out are tracked in browser localStorage and picked more often until you get them right. You can edit your text and check again; only the first check of a task counts toward your stats. Requires the [local bridge](#ai-features-local-bridge).

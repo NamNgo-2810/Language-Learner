@@ -77,7 +77,12 @@ async function postJSON(url, payload, unreachableMessage) {
 
 // POST to a bridge task, e.g. callBridge("/api/hanviet", { char }).
 function callBridge(path, payload) {
-  return postJSON(LOCAL_BRIDGE_URL + path, payload, BRIDGE_UNREACHABLE);
+  return postJSON(LOCAL_BRIDGE_URL + path, payload, BRIDGE_UNREACHABLE).catch((err) => {
+    // The bridge answers unknown tasks with "not found": it was started before
+    // this feature existed.
+    if (err.message === "not found") throw new Error("the local bridge is an older version — stop it and run `npm run bridge` again");
+    throw err;
+  });
 }
 
 // POST to the cloud server (same origin).
@@ -101,6 +106,8 @@ const screens = {
   language: el("screen-language"),
   mode: el("screen-mode"),
   add: el("screen-add"),
+  wordbase: el("screen-wordbase"),
+  graph: el("screen-graph"),
   quiz: el("screen-quiz"),
   story: el("screen-story"),
   compose: el("screen-compose"),
@@ -127,6 +134,10 @@ function applyLanguageTheme() {
   const toggle = el("theme-toggle");
   toggle.classList.toggle("hidden", !themeCls);
   toggle.textContent = active ? "◐ Normal theme" : "☁ 西游 theme";
+  if (graphView) {
+    nodeColor.css = null;
+    graphView.refreshTheme();
+  }
   toggle.title = active ? "Switch back to the normal theme" : "Switch to the Journey to the West theme";
 }
 
@@ -326,6 +337,8 @@ function recordResult(languageId, char, known, elapsedMs) {
 
   rec.lastSeen = Date.now();
   stats[languageId][char] = rec;
+  if (known) delete rec.boostUntil;
+  else boostLookAlikes(stats[languageId], char);
   saveStats(stats);
   logActivity();
 }
@@ -354,6 +367,31 @@ function rememberingLevel(rec) {
   // If we have timing, weight accuracy 60% / speed 40%; otherwise accuracy only.
   const score = rec.avgMs ? accuracy * 0.6 + speed * 0.4 : accuracy;
   return Math.round(score * 100);
+}
+
+// Missing 清 usually means it's being mixed up with 请 or 情, so the closest
+// words from its component families come up for review too, for a few days or
+// until they're answered correctly.
+const BOOST_DAYS = 3;
+const BOOST_WORDS = 3;
+
+function boostLookAlikes(langStats, char) {
+  const graph = currentGraph();
+  const targets = [];
+  hanCharsOf(char).flatMap((ch) => siblingsOf(graph, ch).slice(0, BOOST_WORDS)).forEach((sibling) => {
+    const entry =
+      state.entries.find((e) => e.char === sibling) || state.entries.find((e) => e.char.includes(sibling));
+    if (entry && entry.char !== char && !targets.includes(entry.char)) targets.push(entry.char);
+  });
+  targets.slice(0, BOOST_WORDS).forEach((target) => {
+    const rec = langStats[target] || { seen: 0, wrong: 0 };
+    rec.boostUntil = Date.now() + BOOST_DAYS * 86400000;
+    langStats[target] = rec;
+  });
+}
+
+function isBoosted(rec) {
+  return Boolean(rec && rec.boostUntil > Date.now());
 }
 
 function statFor(char) {
@@ -406,12 +444,13 @@ function computeWeight(entry, maxSessionIndex) {
   const unseenBoost = rec ? 0 : 2;
   const slowBoost = rec ? slownessFactor(rec) * 3 : 0; // slow-but-correct resurfaces
   const flaggedBoost = rec && rec.flagged ? 8 : 0; // a strong, deliberate boost
+  const lookAlikeBoost = isBoosted(rec) ? 4 : 0; // you just missed a look-alike
   let recencyBoost = 0;
   if (entry.sessionIndex >= 0 && maxSessionIndex >= 0) {
     if (entry.sessionIndex === maxSessionIndex) recencyBoost = 4;
     else if (entry.sessionIndex === maxSessionIndex - 1) recencyBoost = 2;
   }
-  return 1 + wrongBoost + unseenBoost + slowBoost + flaggedBoost + recencyBoost;
+  return 1 + wrongBoost + unseenBoost + slowBoost + flaggedBoost + lookAlikeBoost + recencyBoost;
 }
 
 // "New" = from the two most recent class sessions.
@@ -596,15 +635,21 @@ async function selectLanguage(lang) {
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || "could not load words");
     state.entries = data.entries || [];
+    state.shiftedRows = data.shiftedRows || 0;
   } catch (err) {
     state.entries = [];
+    state.shiftedRows = 0;
     alert(`Couldn't load words for ${lang.name}: ${err.message}`);
   }
+  entriesChanged();
+  resetBulkAdd();
   refreshModeScreen();
   showScreen("mode");
 }
 
 function refreshModeScreen() {
+  refreshShiftedBanner();
+  refreshGraphCard();
   el("mode-lang-title").textContent = state.currentLanguage.name;
   const withSentence = state.entries.filter((e) => e.sentence).length;
   const confusableCount = confusableGroups(state.entries).reduce((sum, g) => sum + g.length, 0);
@@ -746,6 +791,31 @@ function bindStaticEvents() {
     else beginQuiz(state.mode, missed, { skipCap: true });
   });
 
+  el("shifted-fix-btn").addEventListener("click", repairShiftedRows);
+  el("go-to-graph").addEventListener("click", () => openGraph());
+  el("back-to-modes-from-graph").addEventListener("click", () => {
+    refreshModeScreen();
+    showScreen("mode");
+  });
+  el("graph-overview-btn").addEventListener("click", () => {
+    selectGraphNode(null);
+  });
+  el("graph-search").addEventListener("input", (e) => {
+    const id = findGraphNode(e.target.value.trim());
+    if (id) selectGraphNode(id);
+  });
+  el("graph-build-btn").addEventListener("click", buildMissingLinks);
+  // Every chip that names a node (map details, families, add results, lookup).
+  document.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-node]");
+    if (chip) openGraph(chip.dataset.node);
+  });
+
+  el("bulk-prepare-btn").addEventListener("click", prepareBulkAdd);
+  el("bulk-go-btn").addEventListener("click", continueBulkAdd);
+  el("bulk-retry-btn").addEventListener("click", annotateBulkRows);
+  el("bulk-cancel-btn").addEventListener("click", resetBulkAdd);
+
   el("go-to-add").addEventListener("click", () => {
     el("add-lang-name").textContent = state.currentLanguage.name;
     el("add-feedback").textContent = "";
@@ -755,9 +825,21 @@ function bindStaticEvents() {
     el("add-pinyin").value = "";
     el("add-sentence").value = "";
     el("add-confusable-warning").classList.add("hidden");
+    el("bulk-diff").classList.add("hidden");
     showScreen("add");
-    el("add-char").focus();
   });
+  el("go-to-wordbase").addEventListener("click", () => {
+    el("wordbase-lang-name").textContent = state.currentLanguage.name;
+    el("wordbase-search").value = "";
+    renderWordbase();
+    showScreen("wordbase");
+    el("wordbase-search").focus();
+  });
+  el("back-to-modes-from-wordbase").addEventListener("click", () => {
+    refreshModeScreen();
+    showScreen("mode");
+  });
+  el("wordbase-search").addEventListener("input", renderWordbase);
   el("back-to-modes-from-add").addEventListener("click", () => {
     refreshModeScreen();
     showScreen("mode");
@@ -840,7 +922,7 @@ function renderDayList() {
 }
 
 function escapeAttr(str) {
-  return String(str).replace(/"/g, "&quot;").replace(/&/g, "&amp;");
+  return String(str).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
 
 function dayChecks() {
@@ -911,6 +993,20 @@ function launchMode(mode) {
       return;
     }
     beginQuiz(mode, pool);
+  } else if (mode === "family") {
+    const pool = activePool().filter((e) => familyQuestionKinds(e).length);
+    if (!pool.length) {
+      alert("None of the selected words share a component yet. Open the Character Map and link your characters first.");
+      return;
+    }
+    beginQuiz(mode, pool);
+  } else if (mode === "context") {
+    const pool = activePool().filter((e) => usableContexts(e).length);
+    if (!pool.length) {
+      alert("None of the selected words have a sentence yet. Add some with a lesson text on the add screen.");
+      return;
+    }
+    beginQuiz(mode, pool);
   } else if (mode === "sentence") {
     // Each question is a freshly generated sentence built around 1-2 of the
     // learner's words: one cycled through the newest words (so each new word
@@ -978,7 +1074,7 @@ function buildStudyQueue(entries, cap) {
   const rest = [];
   entries.forEach((e) => {
     if (isRecentEntry(e, maxIdx)) recent.push(e);
-    else if (isWeak(statFor(e.char))) weak.push(e);
+    else if (isWeak(statFor(e.char)) || isBoosted(statFor(e.char))) weak.push(e);
     else rest.push(e);
   });
 
@@ -1034,7 +1130,7 @@ function buildFlashcardQueue(entries, cap) {
     if (latestSet.has(e)) return;
     const rec = statFor(e.char);
     if (rec && rec.flagged) flagged.push(e);
-    else if (isWeak(rec)) weak.push(e);
+    else if (isWeak(rec) || isBoosted(rec)) weak.push(e);
     else rest.push(e);
   });
 
@@ -1172,6 +1268,10 @@ function renderQuestion() {
     el("writing-rate").classList.add("hidden");
   } else if (state.mode === "confusables") {
     renderConfusableContext(entry);
+  } else if (state.mode === "family") {
+    renderFamilyQuestion(entry);
+  } else if (state.mode === "context") {
+    renderContextQuestion(entry);
   } else if (state.mode === "sentence") {
     renderSentenceBuilder(entry);
   } else if (state.mode === "listening") {
@@ -1439,6 +1539,90 @@ function answerWriting(known) {
   if (known) state.correctCount++;
   else state.missed.push(entry);
   advance();
+}
+
+// ---------- word base lookup ----------
+
+function wordbaseStatus(entry) {
+  const rec = statFor(entry.char);
+  if (rec && rec.flagged) return "⚑ flagged";
+  if (!rec || !rec.seen) return "not practiced yet";
+  const level = rememberingLevel(rec);
+  return isWeak(rec) ? `weak (${level}%)` : `remembered (${level}%)`;
+}
+
+function renderWordbase() {
+  const raw = el("wordbase-search").value.trim();
+  const summary = el("wordbase-summary");
+  const list = el("wordbase-results");
+  list.innerHTML = "";
+  summary.innerHTML = "";
+  if (!raw) {
+    summary.textContent = `${state.entries.length} entries in your word base.`;
+    return;
+  }
+
+  const q = raw.toLowerCase();
+  const qPinyin = normalizePinyin(raw);
+  const hanziChars = [...new Set([...raw].filter((c) => /\p{Script=Han}/u.test(c)))];
+
+  // Typing a component (青, 氵) also finds the characters built from it.
+  const graph = currentGraph();
+  const family = hanziChars.length === 1 ? familyOf(graph, hanziChars[0]) : [];
+
+  const matches = [];
+  for (const e of state.entries) {
+    let rank = 0;
+    if (e.char === raw) rank = 0;
+    else if (hanziChars.length && e.char.includes(raw)) rank = 1;
+    else if (hanziChars.length && hanziChars.some((c) => e.char.includes(c))) rank = 2;
+    else if (family.some((c) => e.char.includes(c))) rank = 3;
+    else if (!hanziChars.length) {
+      if (qPinyin && normalizePinyin(e.pinyin || "") === qPinyin) rank = 3;
+      else if (qPinyin && normalizePinyin(e.pinyin || "").includes(qPinyin)) rank = 4;
+      else if ((e.hanViet || "").toLowerCase().includes(q)) rank = 4;
+      else if ((e.sentence || "").toLowerCase().includes(q)) rank = 5;
+      else rank = -1;
+    } else rank = -1;
+    if (rank >= 0) matches.push({ e, rank });
+  }
+  matches.sort((a, b) => a.rank - b.rank);
+
+  // Per-character verdict for pasted Chinese text.
+  if (hanziChars.length) {
+    const known = (c) => state.entries.some((e) => e.char === c);
+    const inWord = (c) => state.entries.some((e) => e.char !== c && e.char.includes(c));
+    summary.innerHTML = hanziChars
+      .map((c) => {
+        const uses = familyOf(graph, c).length;
+        const mark =
+          (known(c) ? "✅ learned" : inWord(c) ? "🟡 only inside other words" : uses ? "🧩 not learned on its own" : "❌ not in word base") +
+          (uses ? ` · component of ${uses}` : "");
+        const text = `${escapeHtml(c)} <small>${mark}</small>`;
+        return known(c) || inWord(c) || uses
+          ? `<button type="button" class="wordbase-chip" data-node="c:${c}">${text}</button>`
+          : `<span class="wordbase-chip">${text}</span>`;
+      })
+      .join(" ");
+  } else {
+    summary.textContent = matches.length ? `${matches.length} match(es).` : "No match.";
+  }
+
+  if (!matches.length) {
+    list.innerHTML = `<div class="subtle">Nothing in your word base matches "${escapeHtml(raw)}".</div>`;
+    return;
+  }
+  for (const { e } of matches.slice(0, 100)) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "added-row wordbase-row";
+    row.dataset.node = entryNodeId(e);
+    const detail = [e.pinyin, e.hanViet, e.sentence, e.sessionLabel ? `added ${e.sessionLabel}` : "", wordbaseStatus(e)]
+      .filter(Boolean)
+      .join(" · ");
+    row.innerHTML = `<span>${escapeHtml(e.char)}</span><span class="added-pinyin">${escapeHtml(detail)}</span>`;
+    list.appendChild(row);
+  }
 }
 
 // ---------- review story ----------
@@ -2483,54 +2667,39 @@ async function submitNewCharacter() {
 
   feedback.className = "";
 
-  // Ask Claude (via the bridge) for the Hán Việt, chiết tự and grammar up
-  // front, so they're saved with the word. Best-effort: if the bridge isn't
-  // running the word is still added, Hán Việt / chiết tự get filled in the
-  // first time its flashcard is shown, and grammar by the scan button.
+  const pinyin = pinyinInput.value.trim() || (await expectedPinyinFor(char).catch(() => ""));
+  const word = { char, pinyin, sentence };
+  const existing = state.entries.some((e) => e.char === char);
+  if (existing && !sentence) {
+    feedback.textContent = `${char} is already in your word base. Add a sentence to save it as a new context.`;
+    feedback.className = "incorrect";
+    return;
+  }
+
+  // Best-effort: if the bridge isn't running the word is still added and the
+  // rest gets filled in later (flashcards, grammar scan, character map).
   let info = null;
   let infoError = "";
-  try {
-    feedback.textContent = "Annotating with Claude (Hán Việt, chiết tự, grammar)… this can take up to a minute";
-    const pinyinHint = pinyinInput.value.trim() || (await expectedPinyinFor(char));
-    info = await callBridge("/api/word-info", { char, pinyin: pinyinHint, knownPatterns: knownGrammarPatterns() });
-  } catch (err) {
-    infoError = err.message;
+  if (!existing) {
+    feedback.textContent = "Annotating with Claude (Hán Việt, chiết tự, grammar, components)… this can take up to a minute";
+    const result = await annotateWords([word]);
+    info = result.info.get(char);
+    infoError = result.error;
   }
 
   feedback.textContent = "Saving...";
   try {
-    // Pinyin is generated server-side from the character; no need to send it.
-    const data = await callServer("/api/add-word", {
-      languageId: state.currentLanguage.id,
-      char,
-      sentence: sentence || undefined,
-      ...(info ? { hanViet: info.hanViet, chietu: info.chietu, grammar: info.grammar } : {}),
-    });
-
-    const pinyin = data.pinyin || pinyinInput.value.trim();
-
-    state.entries.push({
-      char,
-      pinyin,
-      sentence: sentence || null,
-      sessionIndex: maxSessionIndex(state.entries) + (data.newSession ? 1 : 0),
-      sessionLabel: data.sessionLabel || null,
-      chietu: data.chietu || null,
-      hanViet: data.hanViet || null,
-      grammar: data.grammar || null,
-      pinyinVariants: data.pinyinVariants || [],
-    });
-    feedback.textContent =
-      `Added ${char} ${pinyin}` + (infoError ? ` (without Hán Việt / chiết tự / grammar: ${infoError})` : "");
+    const diff = await saveWords([{ ...word, ...info, sentence: sentence || (info && info.sentence) || "" }]);
+    feedback.textContent = existing
+      ? `${char} was already there, so the sentence was added to it.`
+      : `Added ${char} ${pinyin}` + (infoError ? ` (without Hán Việt / chiết tự / grammar: ${infoError})` : "");
     feedback.className = "correct";
 
     const row = document.createElement("div");
-    row.className = "added-row";
-    const grammarNote = (data.grammar || []).length
-      ? ` · grammar: ${data.grammar.map((g) => g.pattern).join(", ")}`
-      : "";
+    row.className = "added-row wordbase-row";
+    const links = diff.joined.map((j) => `${j.part}: ${j.existing.join(" ")}`).join(", ");
     row.innerHTML = `<span>${escapeHtml(char)}</span><span class="added-pinyin">${escapeHtml(
-      pinyin + (sentence ? " · " + sentence : "") + grammarNote
+      [pinyin, sentence, links && `linked to ${links}`].filter(Boolean).join(" · ")
     )}</span>`;
     el("add-recent").prepend(row);
 
@@ -2543,6 +2712,626 @@ async function submitNewCharacter() {
     feedback.textContent = `Couldn't save: ${err.message}`;
     feedback.className = "incorrect";
   }
+}
+
+// ---------- adding a word list ----------
+
+// Words per bridge call, and how many calls run side by side.
+const ANNOTATE_BATCH = 5;
+const ANNOTATE_PARALLEL = 2;
+
+// Pulls the words out of a pasted list. A line that's only Chinese and
+// separators holds several words; a line with pinyin or a meaning next to the
+// word (清楚 qīngchu rõ ràng) holds one, the first Chinese run on it.
+function parseWordList(text) {
+  const words = new Set();
+  text.split(/\r?\n/).forEach((line) => {
+    const runs = line.match(/\p{Script=Han}+/gu) || [];
+    if (!runs.length) return;
+    const pieces = line.split(/[,，、;；|/\t]/).filter((p) => p.trim());
+    if (!/\p{Script=Latin}/u.test(line)) runs.forEach((r) => words.add(r));
+    // "学习 xuéxí, 清楚 qīngchu": a word in every piece, not one with an example.
+    else if (pieces.length > 1 && pieces.every((p) => /^\s*(\d+[.)]\s*)?\p{Script=Han}{1,6}(?!\p{Script=Han})/u.test(p)))
+      pieces.forEach((p) => words.add(p.match(/\p{Script=Han}+/u)[0]));
+    else words.add(runs[0]);
+  });
+  return [...words].filter((w) => [...w].length <= 30);
+}
+
+// The sentences of the lesson text that contain the word, up to three.
+function sentencesWith(word, passage) {
+  const sentences = passage.match(/[^。！？!?\n]+[。！？!?]*[”"』」]*/g) || [];
+  return sentences.map((s) => s.trim()).filter((s) => s.includes(word) && s !== word).slice(0, 3);
+}
+
+// Gets Hán Việt, chiết tự, grammar, components and (if missing) a sentence for
+// each word. Failed batches don't stop the others. Returns { info: Map(char ->
+// annotation), error }, with `error` the last failure, or "".
+async function annotateWords(words, onProgress = () => {}) {
+  const info = new Map();
+  let error = "";
+  const batches = [];
+  for (let i = 0; i < words.length; i += ANNOTATE_BATCH) batches.push(words.slice(i, i + ANNOTATE_BATCH));
+  const worker = async () => {
+    while (batches.length) {
+      const batch = batches.shift();
+      try {
+        const data = await callBridge("/api/annotate-batch", {
+          words: batch.map(({ char, pinyin, sentence }) => ({ char, pinyin, sentence })),
+          knownPatterns: knownGrammarPatterns(),
+        });
+        data.words.forEach((w) => info.set(w.char, w));
+        onProgress(info);
+      } catch (err) {
+        error = err.message;
+        if (err.message === BRIDGE_UNREACHABLE) batches.length = 0; // no point trying the rest
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: ANNOTATE_PARALLEL }, worker));
+  return { info, error };
+}
+
+// Saves words to the sheet, updates this session, and returns what changed on
+// the character map (see graphDiff).
+async function saveWords(words) {
+  const before = currentGraph();
+  const data = await callServer("/api/add-words", { languageId: state.currentLanguage.id, words });
+  const sessionIndex = maxSessionIndex(state.entries) + (data.newSession ? 1 : 0);
+  data.added.forEach((e) => state.entries.push({ ...e, sessionIndex }));
+  data.updated.forEach(({ char, contexts }) =>
+    state.entries.filter((e) => e.char === char).forEach((e) => (e.contexts = contexts))
+  );
+  entriesChanged();
+  return { ...graphDiff(before, currentGraph()), added: data.added, updated: data.updated };
+}
+
+// The list being prepared: [{ char, pinyin, sentence, more, existing, include,
+// info }]. Survives leaving the add screen, until it's saved or started over.
+const bulk = { rows: [], source: "", busy: false, tried: false };
+
+function setBulkStatus(text, cls = "") {
+  el("bulk-status").textContent = text;
+  el("bulk-status").className = `bulk-status ${cls}`;
+}
+
+function resetBulkAdd() {
+  bulk.rows = [];
+  bulk.tried = false;
+  bulk.busy = false;
+  bulk.run = (bulk.run || 0) + 1; // results of a run still in progress are dropped
+  el("bulk-prepare-btn").disabled = false;
+  el("bulk-input").classList.remove("hidden");
+  el("bulk-preview").classList.add("hidden");
+  setBulkStatus("");
+}
+
+async function prepareBulkAdd() {
+  const list = el("bulk-list").value;
+  const passage = el("bulk-passage").value.trim();
+  resetBulkAdd();
+  const run = bulk.run;
+  el("bulk-diff").classList.add("hidden");
+  bulk.source = el("bulk-source").value.trim();
+  const btn = el("bulk-prepare-btn");
+  btn.disabled = true;
+  try {
+    const known = new Set(state.entries.map((e) => e.char));
+    let words = parseWordList(list);
+    const fromText = !words.length && Boolean(passage);
+    if (fromText) {
+      setBulkStatus("Picking the vocabulary out of your text…");
+      words = (await callBridge("/api/extract-words", { text: passage })).words;
+    }
+    if (!words.length) throw new Error("no Chinese words found. Paste a word list or a lesson text");
+    const { pinyins } = await callServer("/api/pinyin", { chars: words });
+    if (run !== bulk.run) return;
+    bulk.rows = words.map((char, i) => {
+      const [sentence = "", ...more] = sentencesWith(char, passage);
+      const existing = known.has(char);
+      return {
+        char,
+        pinyin: pinyins[i] || "",
+        sentence,
+        more,
+        existing,
+        // A known word is only worth saving again for a new context.
+        include: !existing || (!fromText && Boolean(sentence)),
+        info: null,
+      };
+    });
+    el("bulk-input").classList.add("hidden");
+    el("bulk-preview").classList.remove("hidden");
+    renderBulkRows();
+    // Words picked from a text are Claude's guess, so let the learner choose first.
+    if (fromText) setBulkStatus("Untick the words you don't need, then continue.");
+    else await annotateBulkRows();
+  } catch (err) {
+    if (run === bulk.run) setBulkStatus(`Couldn't prepare the list: ${err.message}.`, "incorrect");
+  } finally {
+    if (run === bulk.run) btn.disabled = false;
+  }
+}
+
+function bulkToAnnotate() {
+  return bulk.rows.filter((r) => r.include && !r.existing && !r.info);
+}
+
+async function annotateBulkRows() {
+  const run = bulk.run;
+  const todo = bulkToAnnotate();
+  bulk.tried = true;
+  if (!todo.length) {
+    setBulkStatus("Ready to save.");
+    return updateBulkButtons();
+  }
+  bulk.busy = true;
+  updateBulkButtons();
+  const progress = (n) => setBulkStatus(`Claude is working on your words… ${n} of ${todo.length} done. A long list takes a few minutes.`);
+  progress(0);
+  const { error } = await annotateWords(todo, (info) => {
+    if (run !== bulk.run) return;
+    todo.forEach((row) => {
+      const got = info.get(row.char);
+      if (!got || row.info) return;
+      row.info = got;
+      if (!row.sentence) row.sentence = got.sentence;
+      renderBulkRow(row);
+    });
+    progress(info.size);
+  });
+  if (run !== bulk.run) return;
+  bulk.busy = false;
+  const missing = bulkToAnnotate().length;
+  setBulkStatus(
+    missing
+      ? `${missing} word${missing === 1 ? "" : "s"} couldn't be annotated${error ? `: ${error}` : ""}. You can save anyway and fill them in later.`
+      : "Check the details, edit anything that's off, then save.",
+    missing ? "incorrect" : ""
+  );
+  updateBulkButtons();
+}
+
+function continueBulkAdd() {
+  if (!bulk.tried && bulkToAnnotate().length) return annotateBulkRows();
+  return saveBulkAdd();
+}
+
+function updateBulkButtons() {
+  const n = bulk.rows.filter((r) => r.include).length;
+  const todo = bulkToAnnotate().length;
+  const go = el("bulk-go-btn");
+  go.disabled = bulk.busy || !n;
+  const words = `${n} word${n === 1 ? "" : "s"}`;
+  go.textContent = bulk.busy ? "Working…" : !bulk.tried && todo ? `Continue with ${words}` : `Save ${words}`;
+  el("bulk-retry-btn").classList.toggle("hidden", bulk.busy || !bulk.tried || !todo);
+}
+
+function renderBulkRows() {
+  el("bulk-rows").innerHTML = "";
+  bulk.rows.forEach((row) => {
+    row.box = document.createElement("div");
+    row.box.className = "bulk-row";
+    el("bulk-rows").appendChild(row.box);
+    renderBulkRow(row);
+  });
+  updateBulkButtons();
+}
+
+function renderBulkRow(row) {
+  const { info } = row;
+  // Don't redraw a row while the learner is typing in it.
+  if (row.box.contains(document.activeElement)) {
+    const redraw = () => setTimeout(() => !row.box.contains(document.activeElement) && renderBulkRow(row), 0);
+    row.box.addEventListener("focusout", redraw, { once: true });
+    return;
+  }
+  const field = (name, label, value) =>
+    `<label class="bulk-field"><span>${label}</span><input type="text" data-field="${name}" value="${escapeAttr(value || "")}"></label>`;
+  const parts = info
+    ? Object.entries(info.components || {})
+        .filter(([, list]) => list.length)
+        .map(([ch, list]) => `${ch} = ${list.map((p) => p.part).join(" + ")}`)
+        .join(" · ")
+    : "";
+  row.box.classList.toggle("off", !row.include);
+  row.box.innerHTML =
+    `<label class="bulk-head"><input type="checkbox" ${row.include ? "checked" : ""}>` +
+    `<span class="bulk-char">${escapeHtml(row.char)}</span>` +
+    `<span class="added-pinyin">${escapeHtml(row.existing ? "already in your word base" + (row.sentence ? ", adds a new context" : "") : parts)}</span></label>` +
+    (row.existing ? "" : field("pinyin", "Pinyin", row.pinyin)) +
+    field("sentence", "Sentence", row.sentence) +
+    (info ? field("hanViet", "Hán Việt", info.hanViet) + field("chietu", "Chiết tự", info.chietu) : "");
+  row.box.querySelector("input[type=checkbox]").addEventListener("change", (e) => {
+    row.include = e.target.checked;
+    row.box.classList.toggle("off", !row.include);
+    updateBulkButtons();
+  });
+  row.box.querySelectorAll("[data-field]").forEach((input) =>
+    input.addEventListener("input", () => {
+      const name = input.dataset.field;
+      if (name === "hanViet" || name === "chietu") row.info[name] = input.value;
+      else row[name] = input.value;
+    })
+  );
+}
+
+async function saveBulkAdd() {
+  const { source, run } = bulk;
+  const words = bulk.rows
+    .filter((r) => r.include)
+    .map((r) => {
+      const sentence = r.sentence.trim();
+      // The main sentence is only repeated as a context to record its lesson.
+      const contexts = [...(sentence && source ? [sentence] : []), ...r.more].map((s) => ({ sentence: s, source }));
+      const { hanViet, chietu, grammar, components } = r.info || {};
+      return { char: r.char, pinyin: r.pinyin.trim(), sentence, contexts, hanViet, chietu, grammar, components };
+    });
+  bulk.busy = true;
+  updateBulkButtons();
+  setBulkStatus("Saving…");
+  try {
+    const diff = await saveWords(words);
+    if (run !== bulk.run) return;
+    resetBulkAdd();
+    el("bulk-list").value = "";
+    el("bulk-passage").value = "";
+    renderBulkDiff(diff);
+  } catch (err) {
+    if (run !== bulk.run) return;
+    bulk.busy = false;
+    updateBulkButtons();
+    setBulkStatus(`Couldn't save: ${err.message}`, "incorrect");
+  }
+}
+
+function charChip(ch, cls = "") {
+  return `<button type="button" class="node-chip ${cls}" data-node="c:${ch}">${escapeHtml(ch)}</button>`;
+}
+
+function partChip(part) {
+  const n = currentGraph().nodes.get(`c:${part}`);
+  return `<button type="button" class="node-chip part" data-node="c:${part}">${escapeHtml(nodeLabel(n))}</button>`;
+}
+
+function renderBulkDiff({ added, updated, joined, started, newChars }) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const linked = joined.filter((j) => j.existing.length);
+  const fresh = joined.filter((j) => !j.existing.length);
+  const line = (j) =>
+    `<div class="diff-line">${partChip(j.part)}<span class="chip-row">${j.added.map((c) => charChip(c, "added")).join("")}` +
+    `${j.existing.slice(0, 12).map((c) => charChip(c)).join("")}${j.existing.length > 12 ? `<span class="subtle-inline">+${j.existing.length - 12}</span>` : ""}</span></div>`;
+  el("bulk-diff").innerHTML =
+    `<h3 class="graph-heading">Saved ${plural(added.length, "new word")}${updated.length ? `, new context for ${plural(updated.length, "known word")}` : ""}</h3>` +
+    (linked.length ? `<p class="subtle">These joined characters you already know (new ones highlighted):</p>${linked.map(line).join("")}` : "") +
+    (fresh.length ? `<p class="subtle">New families, all from this list:</p>${fresh.map(line).join("")}` : "") +
+    (started.length ? `<p class="subtle">First character with this component:</p><div class="chip-row">${started.map(partChip).join("")}</div>` : "") +
+    (newChars.length || !added.length ? "" : `<p class="subtle">No new links yet. Open the Character Map to link characters that Claude hasn't analysed.</p>`);
+  el("bulk-diff").classList.remove("hidden");
+}
+
+// Rows an earlier version wrote into the wrong columns (see sheets.js). They're
+// hidden from the app until moved, so offer to move them.
+function refreshShiftedBanner() {
+  const n = state.shiftedRows || 0;
+  el("shifted-banner").classList.toggle("hidden", !n);
+  el("shifted-fix-btn").disabled = false;
+  el("shifted-text").textContent =
+    `${n} word${n === 1 ? " was" : "s were"} saved in the wrong sheet columns, so the app can't see ${n === 1 ? "it" : "them"}.`;
+}
+
+async function repairShiftedRows() {
+  el("shifted-fix-btn").disabled = true;
+  el("shifted-text").textContent = "Moving the rows back to column D…";
+  try {
+    const { rows } = await callServer("/api/repair-rows", { languageId: state.currentLanguage.id });
+    await selectLanguage(state.currentLanguage);
+    showToast(`Recovered ${rows} word${rows === 1 ? "" : "s"}`);
+  } catch (err) {
+    refreshShiftedBanner();
+    el("shifted-text").textContent = `Couldn't move the rows: ${err.message}`;
+  }
+}
+
+// ---------- character map ----------
+
+// Rebuilt on demand after the word list changes (see graph.js).
+let graphCache = null;
+let graphView = null;
+let graphSelected = null;
+
+function currentGraph() {
+  if (!graphCache) graphCache = buildGraph(state.entries);
+  return graphCache;
+}
+
+function entriesChanged() {
+  graphCache = null;
+}
+
+// Characters in the word list whose components aren't known yet.
+function unlinkedChars() {
+  const chars = new Set();
+  state.entries.forEach((e) => hanCharsOf(e.char).forEach((c) => !(e.components && e.components[c]) && chars.add(c)));
+  return [...chars];
+}
+
+function refreshGraphCard() {
+  const n = families(currentGraph()).length;
+  el("graph-card-desc").textContent = n
+    ? `${n} families of characters that share a component`
+    : "See which of your characters share a component";
+}
+
+function nodeEntries(n) {
+  return n.kind === "char" ? state.entries.filter((e) => e.char.includes(n.label)) : n.entry ? [n.entry] : [];
+}
+
+function nodeColor(n) {
+  const css = nodeColor.css || (nodeColor.css = getComputedStyle(document.body));
+  const color = (name) => css.getPropertyValue(name).trim();
+  if (n.kind === "source") return color("--border");
+  // A character seen only inside words takes the best of those words.
+  const recs = (n.entry ? [n.entry] : nodeEntries(n)).map((e) => statFor(e.char)).filter((r) => r && (r.seen || r.flagged));
+  if (!recs.length) return color("--subtle");
+  return color(recs.every(isWeak) ? "--bad" : "--good");
+}
+
+function openGraph(id) {
+  showScreen("graph");
+  if (!graphView) graphView = new GraphView(el("graph-canvas"), { colorOf: nodeColor, onSelect: selectGraphNode });
+  renderGraphLists();
+  selectGraphNode(id || null);
+  window.scrollTo({ top: 0 });
+}
+
+function renderGraphLists() {
+  const graph = currentGraph();
+  const list = families(graph);
+  const missing = unlinkedChars();
+  const chars = [...graph.nodes.values()].filter((n) => n.kind === "char" && n.inBase).length;
+  el("graph-summary").textContent = `${chars} characters, ${list.length} families. Click a character to see what it's linked to.`;
+  el("graph-missing").classList.toggle("hidden", !missing.length);
+  el("graph-missing-text").textContent = `${missing.length} character${missing.length === 1 ? " isn't" : "s aren't"} linked yet.`;
+  el("graph-families-heading").classList.toggle("hidden", !list.length);
+  el("graph-families").innerHTML = list
+    .slice(0, 40)
+    .map((f) => `<button type="button" class="node-chip" data-node="${f.node.id}">${escapeHtml(nodeLabel(f.node))} <small>${f.members.length}</small></button>`)
+    .join("");
+}
+
+// Exact word or character first, then any part form (氵 -> 水).
+function findGraphNode(text) {
+  const { nodes } = currentGraph();
+  return [`c:${text}`, `w:${text}`, `c:${canonicalPart(text)}`].find((id) => nodes.has(id)) || null;
+}
+
+function selectGraphNode(id) {
+  const graph = currentGraph();
+  if (id && !graph.nodes.has(id)) id = null;
+  graphSelected = id;
+  // Keep the search box in step, but never rewrite it under the learner's cursor.
+  if (document.activeElement !== el("graph-search")) el("graph-search").value = id ? graph.nodes.get(id).label : "";
+  graphView.show(id ? neighbourhood(graph, id) : overview(graph), id);
+  renderGraphDetail();
+}
+
+const ROLE_LABELS = { sound: "âm", meaning: "nghĩa", both: "âm + nghĩa", form: "" };
+
+function renderGraphDetail() {
+  const box = el("graph-detail");
+  const graph = currentGraph();
+  const n = graph.nodes.get(graphSelected);
+  box.classList.toggle("hidden", !n);
+  if (!n) return;
+  const chips = (ids) =>
+    ids
+      .map((id) => graph.nodes.get(id))
+      .map((o) => `<button type="button" class="node-chip" data-node="${escapeAttr(o.id)}">${escapeHtml(nodeLabel(o))}</button>`)
+      .join("");
+  const section = (title, html) => (html ? `<h4>${title}</h4><div class="chip-row">${html}</div>` : "");
+  const facts = n.entry
+    ? [n.entry.pinyin, n.entry.hanViet, wordbaseStatus(n.entry)]
+    : [n.kind === "source" ? "lesson" : n.inBase ? "you know it from other words" : "component"];
+  if (n.meaning) facts.push(`as a component: ${n.meaning}`);
+
+  const parts = n.kind === "char" ? graph.chars.get(n.label) || [] : [];
+  const partChips = parts
+    .map((p) => {
+      const note = [p.meaning, ROLE_LABELS[p.role]].filter(Boolean).join(", ");
+      return `<button type="button" class="node-chip" data-node="c:${canonicalPart(p.part)}">${escapeHtml(p.part)} <small>${escapeHtml(note)}</small></button>`;
+    })
+    .join("");
+  const siblings = n.kind === "char" ? siblingsOf(graph, n.label).slice(0, 24).map((c) => `c:${c}`) : [];
+  const members = n.kind === "char" ? familyOf(graph, n.label).map((c) => `c:${c}`) : [];
+  const words = linkedIds(graph, n.id, "word");
+  const contexts = n.entry ? contextsOf(n.entry) : [];
+  const practice = familyPracticeEntries(n);
+
+  box.innerHTML =
+    `<div class="graph-title"><span class="graph-glyph">${escapeHtml(nodeLabel(n))}</span><span class="subtle-inline">${escapeHtml(facts.filter(Boolean).join(" · "))}</span></div>` +
+    (n.entry && n.entry.chietu ? `<p>${escapeHtml(n.entry.chietu)}</p>` : "") +
+    section("Components", partChips) +
+    section(`Characters built with ${escapeHtml(nodeLabel(n))}`, chips(members)) +
+    section("Shares a component with", chips(siblings)) +
+    section("Characters", chips(linkedIds(graph, n.id, "char"))) +
+    section(n.kind === "source" ? "Words from this lesson" : "Words", chips(words)) +
+    (contexts.length
+      ? `<h4>Contexts</h4><ul class="context-list">${contexts
+          .map((c) => `<li>${highlightHTML(c.sentence, n.entry.char)}${c.source ? ` <button type="button" class="node-chip" data-node="${escapeAttr(`s:${c.source}`)}">${escapeHtml(c.source)}</button>` : ""}</li>`)
+          .join("")}</ul>`
+      : "") +
+    (practice.length > 1 ? `<button type="button" class="primary-btn" id="graph-practice-btn">Practice this family (${practice.length})</button>` : "");
+  if (practice.length > 1) {
+    el("graph-practice-btn").addEventListener("click", () => {
+      state.randomOrder = false;
+      beginQuiz("family", practice.slice(0, SESSION_CAP), { skipCap: true });
+    });
+  }
+}
+
+// The words to drill for a node: those containing it, its family or siblings.
+function familyPracticeEntries(n) {
+  if (n.kind === "source") return linkedIds(currentGraph(), n.id, "word").map((id) => currentGraph().nodes.get(id).entry).filter((e) => familyQuestionKinds(e).length);
+  if (n.kind !== "char") return [];
+  const graph = currentGraph();
+  const chars = [n.label, ...familyOf(graph, n.label), ...siblingsOf(graph, n.label).slice(0, 12)];
+  const picked = new Map();
+  chars.forEach((ch) => {
+    const e = state.entries.find((x) => x.char === ch) || state.entries.find((x) => x.char.includes(ch));
+    if (e && familyQuestionKinds(e).length) picked.set(e.char, e);
+  });
+  return [...picked.values()];
+}
+
+const COMPONENT_BATCH = 40;
+
+// Asks Claude for the components of characters saved before the map existed.
+// Each batch is saved before the next, so stopping halfway keeps the progress.
+async function buildMissingLinks() {
+  const btn = el("graph-build-btn");
+  const text = el("graph-missing-text");
+  const languageId = state.currentLanguage.id;
+  const pending = unlinkedChars();
+  btn.disabled = true;
+  let done = 0;
+  try {
+    for (let i = 0; i < pending.length; i += COMPONENT_BATCH) {
+      text.textContent = `Claude is linking your characters… ${done} of ${pending.length} done`;
+      const { components } = await callBridge("/api/components-batch", { chars: pending.slice(i, i + COMPONENT_BATCH) });
+      await callServer("/api/save-components", { languageId, components });
+      if (state.currentLanguage.id !== languageId) return;
+      state.entries.forEach((e) => {
+        const found = hanCharsOf(e.char).filter((c) => components[c]);
+        if (found.length) e.components = { ...Object.fromEntries(found.map((c) => [c, components[c]])), ...e.components };
+      });
+      entriesChanged();
+      done += Object.keys(components).length;
+      if (!el("screen-graph").classList.contains("hidden")) {
+        renderGraphLists();
+        selectGraphNode(graphSelected);
+      }
+    }
+    renderGraphLists();
+  } catch (err) {
+    renderGraphLists();
+    text.textContent = `Stopped after ${done} of ${pending.length}: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- family and context quizzes ----------
+
+function highlightHTML(sentence, word) {
+  return sentence.split(word).map(escapeHtml).join(`<span class="target">${escapeHtml(word)}</span>`);
+}
+
+function usableContexts(entry) {
+  return contextsOf(entry).filter((c) => c.sentence.includes(entry.char) && c.sentence !== entry.char);
+}
+
+// Shows one of the word's sentences with the word blanked out. Picks at random
+// so a word met in several lessons is seen in all of them.
+function showBlankedContext(entry) {
+  const sentence = shuffle(usableContexts(entry))[0].sentence;
+  el("quiz-prompt").className = "prompt pinyin-context";
+  el("quiz-prompt").innerHTML = sentence.split(entry.char).map(escapeHtml).join('<span class="blank">___</span>');
+}
+
+function renderContextQuestion(entry) {
+  showBlankedContext(entry);
+  setSubprompt("Which word is missing?");
+  // Look-alikes first (they're the real trap), then words of the same length.
+  const length = charLength(entry.char);
+  const alike = hanCharsOf(entry.char).flatMap((c) => siblingsOf(currentGraph(), c).slice(0, 6));
+  const candidates = state.entries.filter(
+    (e) => charLength(e.char) === length && normalizePinyinStrict(e.pinyin) !== normalizePinyinStrict(entry.pinyin)
+  );
+  const near = shuffle(candidates.filter((e) => alike.some((c) => e.char.includes(c)))).slice(0, 2);
+  const options = [...new Set([entry.char, ...[...near, ...shuffle(candidates), ...shuffle(state.entries)].map((e) => e.char)])];
+  renderOptionButtons(shuffle(options.slice(0, 4)), entry.char, entry);
+}
+
+// 他/她/它 fit the same blanks, so they can't be told apart by context.
+const INTERCHANGEABLE = "他她它";
+
+// The question types a word can support, from what's known about its components:
+//   "alike"  which look-alike completes the sentence / matches the pinyin
+//   "member" which character contains this component
+//   "part"   which component is in this character
+function familyQuestionKinds(entry) {
+  const graph = currentGraph();
+  const chars = hanCharsOf(entry.char);
+  const kinds = [];
+  if (chars.some((c) => lookAlikes(entry, c).length)) kinds.push("alike");
+  if (chars.some((c) => (graph.chars.get(c) || []).length) && families(graph).length >= 4) kinds.push("member", "part");
+  return kinds;
+}
+
+function lookAlikes(entry, ch) {
+  const single = (c) => state.entries.find((e) => e.char === c);
+  return siblingsOf(currentGraph(), ch).filter((c) => {
+    if (INTERCHANGEABLE.includes(ch) && INTERCHANGEABLE.includes(c)) return false;
+    // Without a sentence only the pinyin is shown, so same-sounding ones are unfair.
+    if (!usableContexts(entry).length && single(c) && single(c).pinyin === entry.pinyin) return false;
+    // Swapping it in mustn't produce another real word from the list with the same sound.
+    const swapped = single(entry.char.split(ch).join(c));
+    return !(swapped && charLength(entry.char) > 1 && swapped.pinyin === entry.pinyin);
+  });
+}
+
+function renderFamilyQuestion(entry) {
+  const graph = currentGraph();
+  const kinds = familyQuestionKinds(entry);
+  // Telling look-alikes apart is the point; the other two teach the components.
+  const kind = kinds.includes("alike") && Math.random() < 0.6 ? "alike" : shuffle(kinds)[0];
+  const withParts = shuffle(hanCharsOf(entry.char).filter((c) => (graph.chars.get(c) || []).length));
+
+  if (kind === "alike") {
+    const ch = shuffle(hanCharsOf(entry.char).filter((c) => lookAlikes(entry, c).length))[0];
+    const swap = (c) => entry.char.split(ch).join(c);
+    const others = shuffle([...graph.nodes.values()].filter((n) => n.kind === "char" && n.inBase && n.label !== ch).map((n) => n.label));
+    const options = [...new Set([...shuffle(lookAlikes(entry, ch).slice(0, 6)).slice(0, 3), ...others])].slice(0, 3).map(swap);
+    if (usableContexts(entry).length) showBlankedContext(entry);
+    else {
+      el("quiz-prompt").className = "prompt pinyin-prompt";
+      el("quiz-prompt").textContent = entry.pinyin;
+    }
+    setSubprompt(`${escapeHtml(usableContexts(entry).length ? entry.pinyin : "Which one is it?")}${entry.hanViet && isHanVietEnabled() ? ` · ${escapeHtml(entry.hanViet)}` : ""}`);
+    return renderOptionButtons(shuffle([entry.char, ...options]), entry.char, entry);
+  }
+
+  const ch = withParts[0];
+  const parts = graph.chars.get(ch);
+  const part = shuffle(parts)[0];
+  const ownParts = new Set(parts.map((p) => canonicalPart(p.part)));
+  if (kind === "member") {
+    el("quiz-prompt").className = "prompt";
+    el("quiz-prompt").textContent = part.part;
+    setSubprompt(`${part.meaning ? `${escapeHtml(part.meaning)}. ` : ""}Which character contains it?`);
+    const family = new Set(familyOf(graph, part.part));
+    const others = shuffle([...graph.chars.keys()].filter((c) => !family.has(c) && c !== canonicalPart(part.part) && graph.chars.get(c).length));
+    return renderOptionButtons(shuffle([ch, ...others.slice(0, 3)]), ch, entry);
+  }
+  el("quiz-prompt").className = "prompt";
+  el("quiz-prompt").textContent = ch;
+  setSubprompt("Which component is in this character?");
+  const otherParts = shuffle(families(graph).map((f) => f.part).filter((p) => !ownParts.has(p) && p !== ch));
+  renderOptionButtons(shuffle([part.part, ...otherParts.slice(0, 3)]), part.part, entry);
+}
+
+// "清楚 qīng chu · thanh sở" and "清 = 氵 nước + 青 xanh (âm)" after an answer.
+function answerExplanationHTML(entry) {
+  const graph = currentGraph();
+  const lines = hanCharsOf(entry.char)
+    .filter((c) => (graph.chars.get(c) || []).length)
+    .map((c) => {
+      const parts = graph.chars.get(c).map((p) => `${p.part}${p.meaning ? ` ${p.meaning}` : ""}${ROLE_LABELS[p.role] ? ` (${ROLE_LABELS[p.role]})` : ""}`);
+      return `<div class="parts-line">${escapeHtml(`${c} = ${parts.join(" + ")}`)}</div>`;
+    });
+  const head = [entry.char, entry.pinyin, entry.hanViet].filter(Boolean).join(" · ");
+  return `<b>${escapeHtml(head)}</b>${lines.join("")}`;
 }
 
 // ---------- multiple choice ----------
@@ -2609,17 +3398,20 @@ function buildOptions(entry, field, preferredPool) {
 // `presetOptions` (optional) skips buildOptions, for modes with their own
 // distractor rules (listening).
 function renderMultipleChoice(entry, field, preferredPool, presetOptions) {
+  const options = presetOptions || buildOptions(entry, field, preferredPool);
+
+  renderOptionButtons(options, entry[field], entry);
+}
+
+function renderOptionButtons(options, correct, entry) {
   const container = el("mc-area");
   container.classList.remove("hidden");
   container.innerHTML = "";
-
-  const options = presetOptions || buildOptions(entry, field, preferredPool);
-
   options.forEach((opt) => {
     const btn = document.createElement("button");
     btn.className = "option-btn";
     btn.textContent = opt;
-    btn.addEventListener("click", () => choose(btn, opt, entry[field], entry));
+    btn.addEventListener("click", () => choose(btn, opt, correct, entry));
     container.appendChild(btn);
   });
 }
@@ -2638,6 +3430,16 @@ function choose(btn, chosen, correct, entry) {
     // Show what was said so a miss teaches the sound, and leave a bit longer to read it.
     setSubprompt(`${escapeHtml(entry.char)} · ${escapeHtml(entry.pinyin)}`);
     setTimeout(advance, 1400);
+    return;
+  }
+  if (state.mode === "family" || state.mode === "context") {
+    setSubprompt(answerExplanationHTML(entry));
+    // Longer after a miss, to read why. Skip if the learner quit meanwhile.
+    const { queue, index } = state;
+    setTimeout(() => {
+      const stillHere = state.queue === queue && state.index === index && !el("screen-quiz").classList.contains("hidden");
+      if (stillHere) advance();
+    }, known ? 1500 : 3500);
     return;
   }
   setTimeout(advance, 700);
